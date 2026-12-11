@@ -84,7 +84,7 @@ It follows gc doctor's protocol: exit 0 when every finding is `ok` or `note`, 1 
 
 1. **The CLI.** With Homebrew installed, `brew install actual-software/actual/actual`, or `brew upgrade` for an older Homebrew install. Otherwise npm, into your own folder: `npm install --global --prefix ~/.local @actualai/actual`, which needs `~/.local/bin` on your PATH. A CLI that's too old and was installed some other way is left alone, and the fix prints the CLI's own upgrade command.
 2. **The plugin**, in each of Claude Code and Codex that the city's agents run.
-   - Claude Code: `claude plugin marketplace add actual-software/actual-plugin`, then `claude plugin install actual@actual-ai --scope user`. A plugin that's installed but turned off gets `claude plugin enable actual@actual-ai --scope user` instead. Claude Code loads the plugin's hooks itself.
+   - Claude Code: `claude plugin marketplace add actual-software/actual-plugin`, then `claude plugin install actual@actual-ai --scope user`. The add runs only when `claude plugin marketplace list` lacks `actual-ai`, since re-adding a marketplace Claude Code already has rewrites its entry in your settings and turns its auto-update off. A plugin that's installed but turned off gets `claude plugin enable actual@actual-ai --scope user` instead. Claude Code loads the plugin's hooks itself.
    - Codex: `codex plugin marketplace add actual-software/actual-plugin`, `codex plugin add actual@actual-ai`, then `actual plugin update --agent codex`, which writes the plugin's hooks into Codex's `hooks.json`.
 3. **The agents' CLI config,** in the folder `ACTUAL_CONFIG_DIR` names. With no `ACTUAL_CONFIG_DIR` in `city.toml`, this step is skipped and the check says what to add.
 

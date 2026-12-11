@@ -58,6 +58,7 @@ BREW_FORMULA = "actual-software/actual/actual"
 NPM_PACKAGE = "@actualai/actual"
 MARKETPLACE_SOURCE = "actual-software/actual-plugin"
 PLUGIN = "actual@actual-ai"
+MARKETPLACE = PLUGIN.split("@")[1]
 # The agents the plugin runs in, by gc's built-in provider family.
 CLAUDE, CODEX = "claude", "codex"
 HOSTS = {CLAUDE: "Claude Code", CODEX: "Codex"}
@@ -797,6 +798,18 @@ def fix_cli(log: FixLog, env: Dict[str, str], copies: List[Union[ClaudePlugin, H
     return cli
 
 
+def claude_marketplaces(claude: str, env: Dict[str, str]) -> Tuple[Optional[List[str]], str]:
+    """The marketplace names Claude Code knows, or None and why when the list can't be read."""
+    code, out, err = run([claude, "plugin", "marketplace", "list", "--json"], env=env)
+    try:
+        listed = json.loads(out) if code == 0 else None
+    except ValueError:
+        listed = None
+    if not isinstance(listed, list):
+        return None, last_line(err, code) if code else "it printed no list"
+    return [str(m.get("name")) for m in listed if isinstance(m, dict) and m.get("name")], ""
+
+
 def fix_claude(log: FixLog, env: Dict[str, str]) -> bool:
     plugin = ClaudePlugin(env["PATH"])
     if plugin.ready():
@@ -809,8 +822,14 @@ def fix_claude(log: FixLog, env: Dict[str, str]) -> bool:
         log.write(f"plugin: couldn't read Claude Code's plugins ({plugin.error})")
         return False
     if plugin.entry is None:
-        steps = [[plugin.claude, "plugin", "marketplace", "add", MARKETPLACE_SOURCE],
-                 [plugin.claude, "plugin", "install", PLUGIN, "--scope", "user"]]
+        # Re-adding a marketplace Claude Code already has rewrites its entry in the user's settings and
+        # drops autoUpdate, so the add runs only when the marketplace is missing.
+        known, why = claude_marketplaces(plugin.claude, env)
+        if known is None:
+            log.write(f"plugin: couldn't read Claude Code's marketplaces ({why}), so the fix leaves them alone")
+            return False
+        steps = [] if MARKETPLACE in known else [[plugin.claude, "plugin", "marketplace", "add", MARKETPLACE_SOURCE]]
+        steps.append([plugin.claude, "plugin", "install", PLUGIN, "--scope", "user"])
     elif not plugin.entry.get("enabled"):
         steps = [[plugin.claude, "plugin", "enable", PLUGIN, "--scope", "user"]]
     else:

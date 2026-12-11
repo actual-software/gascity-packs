@@ -152,11 +152,16 @@ if args == ["plugin", "list", "--json"]:
         sys.exit("plugin list failed")
     print(json.dumps([dict(id="actual@actual-ai", version=version, scope=plugin["scope"], enabled=plugin["enabled"],
                            installPath=str(root))] if plugin else []))
+elif args == ["plugin", "marketplace", "list", "--json"]:
+    if state.get("claude_marketplace_list_fails"):
+        sys.exit("marketplace list failed")
+    print(json.dumps([dict(name="actual-ai", source="github", repo="actual-software/actual-plugin")]
+                     if "claude_marketplace" in state else []))
 elif args == ["plugin", "marketplace", "add", "actual-software/actual-plugin"]:
-    state["claude_marketplace"] = True
+    state["claude_marketplace"] = {}  # like Claude Code 2.1.287, a re-add rewrites the entry without autoUpdate
     save()
 elif args == ["plugin", "install", "actual@actual-ai", "--scope", "user"]:
-    if not state.get("claude_marketplace"):
+    if "claude_marketplace" not in state:
         sys.exit('Plugin "actual" not found in marketplace "actual-ai"')
     (root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
     (root / "hooks" / "lib").mkdir(parents=True, exist_ok=True)
@@ -696,7 +701,7 @@ class FixTests(Box):
         """The calls that change something: every stand-in call but the reads of the CLI and Claude Code."""
         return [[c["tool"]] + c["argv"] for c in self.calls()
                 if (c["tool"] != "actual" or c["argv"][:2] in (["plugin", "update"], ["config", "set"]))
-                and c["argv"][:2] != ["plugin", "list"]]
+                and c["argv"][:2] != ["plugin", "list"] and c["argv"][:3] != ["plugin", "marketplace", "list"]]
 
     def test_npm_installs_into_your_own_folder_then_the_plugin_then_the_agents_config(self):
         code, out = self.fix()
@@ -802,6 +807,25 @@ class FixTests(Box):
         code, out = self.fix()
         self.assertEqual(code, 0, out)
         self.assertEqual(self.ran(), [["claude", "plugin", "enable", "actual@actual-ai", "--scope", "user"]])
+
+    def test_a_known_marketplace_is_not_added_again(self):
+        self.city_runs("claude")
+        self.install_cli(self.bin)
+        self.set_agent_config()
+        self.state["claude_marketplace"] = {"autoUpdate": True}  # on disk, the plugin uninstalled
+        code, out = self.fix()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.ran(), [["claude", "plugin", "install", "actual@actual-ai", "--scope", "user"]])
+        self.assertEqual(self.state["claude_marketplace"], {"autoUpdate": True})
+
+    def test_an_unreadable_marketplace_list_stops_before_any_claude_write(self):
+        self.city_runs("claude")
+        self.install_cli(self.bin)
+        self.state["claude_marketplace_list_fails"] = True
+        code, out = self.fix()
+        self.assertEqual(code, 1, out)
+        self.assertIn("couldn't read Claude Code's marketplaces (marketplace list failed)", out)
+        self.assertEqual(self.ran(), [])
 
     def test_a_city_running_neither_installs_nothing(self):
         self.city_runs("gemini")

@@ -28,7 +28,7 @@ claude plugin marketplace add actual-software/actual-plugin
 claude plugin install actual@actual-ai --scope user
 ```
 
-If `claude plugin list` shows the plugin turned off, `claude plugin enable actual@actual-ai --scope user` turns it on. Claude Code loads the plugin's hooks itself, so there's nothing more to run. In a Claude Code session, `/plugin marketplace add actual-software/actual-plugin` and `/plugin install actual@actual-ai` do the same. [Install the plugin](https://docs.actual.ai/install-plugin) covers both agents.
+Skip the first line when `claude plugin marketplace list` already shows `actual-ai`: re-adding it rewrites its entry in your settings and turns its auto-update off. If `claude plugin list` shows the plugin turned off, `claude plugin enable actual@actual-ai --scope user` turns it on. Claude Code loads the plugin's hooks itself, so there's nothing more to run. In a Claude Code session, `/plugin marketplace add actual-software/actual-plugin` and `/plugin install actual@actual-ai` do the same. [Install the plugin](https://docs.actual.ai/install-plugin) covers both agents.
 
 ## The plugin in Codex
 
