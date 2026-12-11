@@ -19,6 +19,10 @@ followed to its built-in family):
   fragment, and a CLI config folder of the agents' own, with its settings;
 * each rig's .actual/rules: parsed, committed and on origin/main.
 
+When Claude Code or Codex isn't on PATH, no agent can start in it, so the check
+and the fix skip it with a note; the check fails only when none of the ones the
+city's agents run is on PATH.
+
 It speaks gc doctor's protocol: exit 0 when everything is in place, 1 when a
 piece is missing or unconfirmed, 2 when no check can run. The first line is the
 summary and each later line one finding. It only reads, and it runs the CLI with
@@ -408,8 +412,9 @@ class City:
                 found.append((str(rig["Name"]), Path(str(rig["Path"]))))
         return found
 
-    def hosts(self) -> Tuple[List[str], List[str]]:
-        """The plugin's agents (CLAUDE, CODEX) that the city's agents run, and the agents running neither.
+    def hosts(self) -> Tuple[Dict[str, List[str]], List[str]]:
+        """The plugin's agents (CLAUDE, CODEX) that the city's agents run, each with the names of the agents
+        that run it, and the agents running neither.
 
         An agent with a start command of its own, such as gc's control dispatcher, runs no coding agent
         through a provider, so it counts as neither and isn't listed.
@@ -418,17 +423,21 @@ class City:
         workspace = config.get("Workspace") or {}
         providers = config.get("Providers") or {}
         agents = [a for a in config.get("Agents") or [] if isinstance(a, dict)] or [{"Name": "workspace"}]
-        found, others = set(), []
+        found: Dict[str, List[str]] = {}
+        others: List[str] = []
         for agent in agents:
             name = str(agent.get("Provider") or workspace.get("Provider") or "")
             if agent.get("StartCommand") or (not name and workspace.get("StartCommand")):
                 continue
             family = provider_family(name, providers if isinstance(providers, dict) else {})
+            label = str(agent.get("Name") or "?")
+            if agent.get("Dir"):  # a rig's agent, which gc names <rig>/<agent>
+                label = f"{agent['Dir']}/{label}"
             if family in HOSTS:
-                found.add(family)
+                found.setdefault(family, []).append(label)
             else:
-                others.append(str(agent.get("Name") or "?"))
-        return [h for h in HOSTS if h in found], others
+                others.append(label)
+        return {h: found[h] for h in HOSTS if h in found}, others
 
     def agent_dir(self) -> Tuple[Optional[str], str]:
         """The agents' CLI config folder from [workspace.env], expanded, or why it's unusable."""
@@ -639,29 +648,47 @@ def check_rigs(city: City, cli: Cli) -> List[Finding]:
     return found
 
 
-def plugin_hosts(city: City, path_env: Optional[str] = None) -> Tuple[List[str], List[str]]:
-    """Where to set the plugin up: the agents the city runs, or with no readable city, those on PATH."""
-    if city.config is not None:
-        return city.hosts()
-    return [h for h in HOSTS if shutil.which(h, path=path_env)], []
+def plugin_hosts(city: City, path_env: Optional[str] = None) -> Tuple[List[str], Dict[str, List[str]], List[str]]:
+    """Where to set the plugin up: the agents the city runs that are on PATH; those that aren't, each with the
+    city's agents that run it; and the city's agents running neither. With no readable city, those on PATH."""
+    if city.config is None:
+        return [h for h in HOSTS if shutil.which(h, path=path_env)], {}, []
+    runs, others = city.hosts()
+    absent = {h: agents for h, agents in runs.items() if shutil.which(h, path=path_env) is None}
+    return [h for h in runs if h not in absent], absent, others
 
 
-def check_hosts(city: City, hosts: List[str], others: List[str]) -> List[Finding]:
+def few(names: List[str]) -> str:
+    return ", ".join(names[:3]) + (", …" if len(names) > 3 else "")
+
+
+def skipped(host: str, agents: List[str], by: str) -> str:
+    return (f"{HOSTS[host]} isn't on PATH, so the {by} skips it, and the {len(agents)} agent(s) that run it can't "
+            f"start: {few(agents)}")
+
+
+def check_hosts(city: City, hosts: List[str], absent: Dict[str, List[str]], others: List[str]) -> List[Finding]:
+    if not hosts and absent:
+        if len(absent) == 1:
+            host = HOSTS[next(iter(absent))]
+            return [Finding(FAIL, f"{host} isn't on PATH, and the plugin runs inside {host}: install it first")]
+        return [Finding(FAIL, "neither Claude Code nor Codex is on PATH, and the plugin runs inside one of them: "
+                              "install one of them first")]
     if not hosts:
         if city.config is None:
             return [Finding(FAIL, "neither Claude Code nor Codex is on PATH, and the plugin runs inside one of them")]
         return [Finding(WARN, "none of the city's agents runs Claude Code or Codex, the two agents the plugin works "
                               "in, so no change is checked")]
+    found = [Finding(NOTE, skipped(host, agents, "check")) for host, agents in absent.items()]
     if others:
-        names = ", ".join(others[:3]) + (", …" if len(others) > 3 else "")
-        return [Finding(NOTE, f"{len(others)} agent(s) run neither Claude Code nor Codex, so the plugin can't check "
-                              f"their changes: {names}")]
-    return []
+        found.append(Finding(NOTE, f"{len(others)} agent(s) run neither Claude Code nor Codex, so the plugin can't "
+                                   f"check their changes: {few(others)}"))
+    return found
 
 
 def survey(city_given: Optional[str]) -> List[Finding]:
     city = City(city_given)
-    hosts, others = plugin_hosts(city)
+    hosts, absent, others = plugin_hosts(city)
     claude = ClaudePlugin() if CLAUDE in hosts else None
     codex = Hooks() if CODEX in hosts else None
     cli = Cli()
@@ -670,7 +697,7 @@ def survey(city_given: Optional[str]) -> List[Finding]:
         findings += check_claude(claude)
     if codex is not None:
         findings += check_codex(codex)
-    findings += check_hosts(city, hosts, others)
+    findings += check_hosts(city, hosts, absent, others)
     works = cli.version is not None
     if works:
         findings += check_sign_in(cli)
@@ -910,17 +937,27 @@ def fix(city_given: Optional[str]) -> int:
     city = City(city_given)
     log = FixLog(city)
     env = install_env()
-    hosts, _ = plugin_hosts(city, env["PATH"])
+    hosts, absent, _ = plugin_hosts(city, env["PATH"])
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    names = " and ".join(HOSTS[h] for h in hosts) or "no agent"
+    names = " and ".join(HOSTS[h] for h in hosts or absent) or "no agent"
     log.write(f"{stamp} actual:setup fix for {names}{' (log: ' + str(log.path) + ')' if log.path else ''}")
-    if not hosts:
+    if not hosts and not absent:
         log.write("none of the city's agents runs Claude Code or Codex, so there's nothing to set up"
                   if city.config is not None else "neither Claude Code nor Codex is on PATH, so there's nothing "
                   "to set up")
         return 1
+    if hosts:
+        for host, agents in absent.items():
+            log.write(f"plugin: {skipped(host, agents, 'fix')}")
     cli = fix_cli(log, env, [ClaudePlugin(env["PATH"]) if h == CLAUDE else Hooks() for h in hosts])
     ok = cli is not None
+    if ok and not hosts:
+        if len(absent) == 1:
+            host = HOSTS[next(iter(absent))]
+            log.write(f"plugin: {host} isn't on PATH; install {host}, then run the fix again")
+        else:
+            log.write("plugin: neither Claude Code nor Codex is on PATH; install one of them, then run the fix again")
+        ok = False
     for host in hosts:
         ok = ok and (fix_claude(log, env) if host == CLAUDE else fix_codex(log, env, cli))
     ok = ok and fix_agents(log, env, cli, city)

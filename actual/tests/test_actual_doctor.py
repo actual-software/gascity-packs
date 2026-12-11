@@ -636,6 +636,36 @@ class ClaudeCheckTests(Box):
         self.assertIn("plugin 3.7.6 in Claude Code", out)
         self.assertIn("plugin 3.7.6 in Codex, its hooks in", out)
 
+    def test_a_city_running_both_on_a_codex_only_machine_skips_claude_code(self):
+        self.city_runs("claude", "codex")
+        self.state["gc_config"]["Agents"].append({"Name": "claude-agent", "Provider": "claude", "Dir": "ascii-art"})
+        (self.bin / "claude").unlink()
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.splitlines()[0], "ready: CLI, plugin and agent settings in place; checks on for ascii-art")
+        self.assertIn("note  Claude Code isn't on PATH, so the check skips it, and the 2 agent(s) that run it can't "
+                      "start: claude-agent, ascii-art/claude-agent", out)
+        self.assertIn("plugin 3.7.6 in Codex, its hooks in", out)
+
+    def test_a_city_running_both_on_a_claude_only_machine_skips_codex(self):
+        self.city_runs("claude", "codex")
+        (self.bin / "codex").unlink()
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("note  Codex isn't on PATH, so the check skips it, and the 1 agent(s) that run it can't start: "
+                      "codex-agent", out)
+        self.assertIn("plugin 3.7.6 in Claude Code", out)
+        self.assertNotIn("hooks.json", out)  # Codex's hooks aren't read
+
+    def test_a_city_running_both_on_a_machine_with_neither_fails(self):
+        self.city_runs("claude", "codex")
+        (self.bin / "claude").unlink()
+        (self.bin / "codex").unlink()
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out.splitlines()[0], "not ready: neither Claude Code nor Codex is on PATH, and the plugin "
+                                              "runs inside one of them: install one of them first")
+
     def test_a_city_running_neither_warns(self):
         self.city_runs("gemini")
         code, out = self.check()
@@ -797,6 +827,58 @@ class FixTests(Box):
                                         ["codex", "plugin", "marketplace"], ["codex", "plugin", "add"]])
         os.environ["PATH"] = self.path(self.home / ".local" / "bin")
         self.assertEqual(self.check()[0], 0)
+
+    def test_a_city_running_both_on_a_codex_only_machine_gets_codex(self):
+        self.city_runs("claude", "codex")
+        (self.bin / "claude").unlink()
+        code, out = self.fix()
+        self.assertEqual(code, 0, out)
+        prefix = str(self.home / ".local")
+        self.assertEqual(self.ran(), [
+            ["npm", "install", "--global", "--prefix", prefix, "@actualai/actual"],
+            ["codex", "plugin", "marketplace", "add", "actual-software/actual-plugin"],
+            ["codex", "plugin", "add", "actual@actual-ai"],
+            ["actual", "plugin", "update", "--agent", "codex"],
+            ["actual", "config", "set", "telemetry.enabled", "false"],
+            ["actual", "config", "set", "update_check.enabled", "false"],
+        ])
+        self.assertIn("fix for Codex (log:", out.splitlines()[0])
+        self.assertIn("plugin: Claude Code isn't on PATH, so the fix skips it, and the 1 agent(s) that run it can't "
+                      "start: claude-agent", out)
+        os.environ["PATH"] = self.path(self.home / ".local" / "bin")
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+
+    def test_a_city_running_both_on_a_claude_only_machine_gets_claude_code(self):
+        self.city_runs("claude", "codex")
+        (self.bin / "codex").unlink()
+        code, out = self.fix()
+        self.assertEqual(code, 0, out)
+        prefix = str(self.home / ".local")
+        self.assertEqual(self.ran(), [
+            ["npm", "install", "--global", "--prefix", prefix, "@actualai/actual"],
+            ["claude", "plugin", "marketplace", "add", "actual-software/actual-plugin"],
+            ["claude", "plugin", "install", "actual@actual-ai", "--scope", "user"],
+            ["actual", "config", "set", "telemetry.enabled", "false"],
+            ["actual", "config", "set", "update_check.enabled", "false"],
+        ])
+        self.assertIn("fix for Claude Code (log:", out.splitlines()[0])
+        self.assertIn("plugin: Codex isn't on PATH, so the fix skips it", out)
+        os.environ["PATH"] = self.path(self.home / ".local" / "bin")
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+
+    def test_a_city_running_both_on_a_machine_with_neither_stops_after_the_cli(self):
+        self.city_runs("claude", "codex")
+        (self.bin / "claude").unlink()
+        (self.bin / "codex").unlink()
+        code, out = self.fix()
+        self.assertEqual(code, 1, out)
+        self.assertIn("fix for Claude Code and Codex (log:", out.splitlines()[0])
+        self.assertIn("plugin: neither Claude Code nor Codex is on PATH; install one of them, then run the fix again",
+                      out)
+        self.assertEqual(self.ran(), [["npm", "install", "--global", "--prefix", str(self.home / ".local"),
+                                       "@actualai/actual"]])
 
     def test_a_turned_off_claude_plugin_is_only_turned_on(self):
         self.city_runs("claude")
