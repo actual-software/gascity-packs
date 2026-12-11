@@ -1,0 +1,27 @@
+# actual — check your agents' changes against a rig's architecture decisions.
+#
+# The checking runs outside gc: the Actual AI plugin's hooks in Codex hand
+# each turn's change to the Actual CLI, which has a model judge it against
+# the rules in the rig's .actual/rules. This pack sets that up and keeps it
+# honest for a city's agents:
+#
+#   1. A DOCTOR CHECK, doctor/setup/ (`actual:setup`), that reads every piece
+#      where it lives: the CLI and the plugin version it needs, the plugin's
+#      hooks in Codex, your own Actual AI sign-in, the agents' settings in
+#      city.toml and their CLI config, and each rig's .actual/rules.
+#   2. A FIX for that check, which installs what's missing with no terminal
+#      and no sudo: the CLI (Homebrew, else npm into ~/.local), the plugin
+#      through Codex's plugin commands and `actual plugin update`, then the
+#      agents' own CLI config. It logs each command in the city.
+#   3. A FRAGMENT, template-fragments/actual-guardrails.template.md, that
+#      tells agents a stopped turn means fix the change, since nobody is
+#      there to approve an exception.
+#
+# No agents, formulas, orders or imports, so it installs alone on any city.
+# The fragment and the agents' environment are opted into in city.toml; the
+# README has the lines.
+
+[pack]
+name = "actual"
+version = "0.1.0"
+schema = 2
