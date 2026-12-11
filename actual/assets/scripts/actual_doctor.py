@@ -408,14 +408,20 @@ class City:
         return found
 
     def hosts(self) -> Tuple[List[str], List[str]]:
-        """The plugin's agents (CLAUDE, CODEX) that the city's agents run, and the agents running neither."""
+        """The plugin's agents (CLAUDE, CODEX) that the city's agents run, and the agents running neither.
+
+        An agent with a start command of its own, such as gc's control dispatcher, runs no coding agent
+        through a provider, so it counts as neither and isn't listed.
+        """
         config = self.config or {}
         workspace = config.get("Workspace") or {}
         providers = config.get("Providers") or {}
         agents = [a for a in config.get("Agents") or [] if isinstance(a, dict)] or [{"Name": "workspace"}]
         found, others = set(), []
         for agent in agents:
-            name = "" if agent.get("StartCommand") else str(agent.get("Provider") or workspace.get("Provider") or "")
+            name = str(agent.get("Provider") or workspace.get("Provider") or "")
+            if agent.get("StartCommand") or (not name and workspace.get("StartCommand")):
+                continue
             family = provider_family(name, providers if isinstance(providers, dict) else {})
             if family in HOSTS:
                 found.add(family)

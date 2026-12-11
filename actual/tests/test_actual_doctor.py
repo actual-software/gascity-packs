@@ -645,6 +645,13 @@ class ClaudeCheckTests(Box):
         self.assertIn("note  1 agent(s) run neither Claude Code nor Codex, so the plugin can't check their changes: "
                       "gemini-agent", out)
 
+    def test_agents_with_their_own_start_command_are_left_out(self):
+        self.state["gc_config"]["Agents"].append({"Name": "control-dispatcher", "Provider": "",
+                                                  "StartCommand": "sh -c 'gc convoy control --serve'"})
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("control-dispatcher", out)
+
     def test_the_workspace_provider_covers_agents_without_one(self):
         config = self.state["gc_config"]
         config["Agents"] = [{"Name": "mayor", "Provider": ""}]
