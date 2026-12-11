@@ -19,7 +19,20 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Add that `export` line to your shell profile as well, then restart the city so its sessions get the new PATH. `actual --version` should print 0.20.0 or newer. [Install the CLI](https://docs.actual.ai/install-cli) covers signed release downloads, and a source build for Linux with a glibc older than 2.39.
 
+## The plugin in Claude Code
+
+For a city whose agents run Claude Code:
+
+```bash
+claude plugin marketplace add actual-software/actual-plugin
+claude plugin install actual@actual-ai --scope user
+```
+
+If `claude plugin list` shows the plugin turned off, `claude plugin enable actual@actual-ai --scope user` turns it on. Claude Code loads the plugin's hooks itself, so there's nothing more to run. In a Claude Code session, `/plugin marketplace add actual-software/actual-plugin` and `/plugin install actual@actual-ai` do the same. [Install the plugin](https://docs.actual.ai/install-plugin) covers both agents.
+
 ## The plugin in Codex
+
+For a city whose agents run Codex:
 
 ```bash
 codex plugin marketplace add actual-software/actual-plugin
@@ -35,12 +48,11 @@ Use the folder `city.toml` names in `ACTUAL_CONFIG_DIR` under `[workspace.env]`:
 
 ```bash
 AGENTS_DIR="$HOME/.actualai/agents"
-ACTUAL_CONFIG_DIR="$AGENTS_DIR" actual config set runner codex-cli
 ACTUAL_CONFIG_DIR="$AGENTS_DIR" actual config set telemetry.enabled false
 ACTUAL_CONFIG_DIR="$AGENTS_DIR" actual config set update_check.enabled false
 ```
 
-To have the agents' checks ask a particular model, `ACTUAL_CONFIG_DIR="$AGENTS_DIR" actual config set model <name>`; without one, Codex's default model judges them.
+Leave the runner unset, so each agent's checks run on that agent's own CLI: `claude` in Claude Code, `codex` in Codex. To have every agent's checks ask one model, `ACTUAL_CONFIG_DIR="$AGENTS_DIR" actual config set model <name>`; without one, each agent's default model judges them.
 
 ## city.toml
 

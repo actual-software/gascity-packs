@@ -1,22 +1,24 @@
 # actual — check your agents' changes against a rig's architecture decisions.
 #
-# The checking runs outside gc: the Actual AI plugin's hooks in Codex hand
-# each turn's change to the Actual CLI, which has a model judge it against
-# the rules in the rig's .actual/rules. This pack sets that up and keeps it
-# honest for a city's agents:
+# The checking runs outside gc: the Actual AI plugin's hooks in Claude Code
+# and Codex hand each turn's change to the Actual CLI, which has a model judge
+# it against the rules in the rig's .actual/rules. This pack sets that up and
+# keeps it honest for a city's agents, in whichever of the two they run:
 #
 #   1. A DOCTOR CHECK, doctor/setup/ (`actual:setup`), that reads every piece
-#      where it lives: the CLI and the plugin version it needs, the plugin's
-#      hooks in Codex, your own Actual AI sign-in, the agents' settings in
-#      city.toml and their CLI config, and each rig's .actual/rules.
+#      where it lives: the CLI and the plugin version it needs, the plugin in
+#      Claude Code and its hooks in Codex, your own Actual AI sign-in, the
+#      agents' settings in city.toml and their CLI config, and each rig's
+#      .actual/rules.
 #   2. A FIX for that check, which installs what's missing with no terminal
 #      and no sudo: the CLI (Homebrew, else npm into ~/.local), the plugin
-#      through Codex's plugin commands and `actual plugin update`, then the
-#      agents' own CLI config. It logs each install and config command
-#      in the city.
+#      through each agent's plugin commands (plus `actual plugin update` for
+#      Codex's hooks), then the agents' own CLI config. It logs each install
+#      and config command in the city.
 #   3. A FRAGMENT, template-fragments/actual-guardrails.template.md, that
-#      tells agents a stopped turn means fix the change, since nobody is
-#      there to approve an exception.
+#      tells agents what a check that sends a change back asks of them, whom
+#      to ask when a rule and the task disagree, and where the install steps
+#      are when the plugin is missing.
 #
 # No agents, formulas, orders or imports, so it installs alone on any city.
 # The fragment and the agents' environment are opted into in city.toml; the

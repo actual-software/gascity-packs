@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from pathlib import Path
 PACK = Path(__file__).resolve().parents[1]
 TOOL = PACK / "assets" / "scripts" / "actual_doctor.py"
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+SAMPLE = FIXTURES / "ascii-art"
 
 spec = importlib.util.spec_from_file_location("actual_doctor", TOOL)
 doctor = importlib.util.module_from_spec(spec)
@@ -88,7 +90,8 @@ elif args == ["whoami"]:
 elif args[:3] == ["rules", "ls", "--json"]:
     rules = os.path.join(args[3], ".actual", "rules")
     docs = [f for f in sorted(os.listdir(rules)) if f.endswith(".md")] if os.path.isdir(rules) else []
-    print(json.dumps({"summary": {"documents": len(docs), "rules": 3 * len(docs), "warnings": 0,
+    count = sum(1 for f in docs for line in open(os.path.join(rules, f)) if line.startswith("- **R-"))
+    print(json.dumps({"summary": {"documents": len(docs), "rules": count, "warnings": 0,
                                   "errors": state.get("rule_errors", 0)}}))
 elif args == ["plugin", "update", "--agent", "codex"]:
     if not state.get("codex_plugin"):
@@ -138,6 +141,36 @@ else:
     sys.exit("unexpected call: " + " ".join(args))
 '''
 
+FAKE_CLAUDE = PRELUDE + r'''
+log("claude")
+home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ["HOME"], ".claude"))
+version = state.get("plugin_version", "3.7.6")
+root = home / "plugins" / "cache" / "actual-ai" / "actual" / version
+plugin = state.get("claude_plugin")
+if args == ["plugin", "list", "--json"]:
+    if state.get("claude_list_fails"):
+        sys.exit("plugin list failed")
+    print(json.dumps([dict(id="actual@actual-ai", version=version, scope=plugin["scope"], enabled=plugin["enabled"],
+                           installPath=str(root))] if plugin else []))
+elif args == ["plugin", "marketplace", "add", "actual-software/actual-plugin"]:
+    state["claude_marketplace"] = True
+    save()
+elif args == ["plugin", "install", "actual@actual-ai", "--scope", "user"]:
+    if not state.get("claude_marketplace"):
+        sys.exit('Plugin "actual" not found in marketplace "actual-ai"')
+    (root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+    (root / "hooks" / "lib").mkdir(parents=True, exist_ok=True)
+    (root / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "actual", "version": version}))
+    (root / "hooks" / "lib" / "bootstrap.sh").write_text("MIN_CLI_VERSION=%s\n" % state.get("min_cli", "0.20.0"))
+    state["claude_plugin"] = {"scope": "user", "enabled": True}
+    save()
+elif args == ["plugin", "enable", "actual@actual-ai", "--scope", "user"] and plugin:
+    plugin["enabled"] = True
+    save()
+else:
+    sys.exit("unexpected call: " + " ".join(args))
+'''
+
 FAKE_NPM = PRELUDE + r'''
 log("npm", update_notifier=os.environ.get("npm_config_update_notifier"))
 if args[:3] == ["install", "--global", "--prefix"] and args[4].startswith("@actualai/actual"):
@@ -173,11 +206,11 @@ class Box(unittest.TestCase):
         self.tools = root / "tools"
         for folder in (self.fakes, self.bin, self.tools):
             folder.mkdir()
-        for name, body in (("actual", FAKE_ACTUAL), ("gc", FAKE_GC), ("codex", FAKE_CODEX), ("npm", FAKE_NPM),
-                           ("brew", FAKE_BREW), ("sudo", FAKE_SUDO)):
+        for name, body in (("actual", FAKE_ACTUAL), ("gc", FAKE_GC), ("codex", FAKE_CODEX), ("claude", FAKE_CLAUDE),
+                           ("npm", FAKE_NPM), ("brew", FAKE_BREW), ("sudo", FAKE_SUDO)):
             (self.fakes / name).write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
             (self.fakes / name).chmod(0o755)
-        for name in ("gc", "codex", "npm", "sudo"):
+        for name in ("gc", "codex", "claude", "npm", "sudo"):
             (self.bin / name).symlink_to(self.fakes / name)
         for name, real in (("git", self.which_real("git")), ("python3", sys.executable)):
             (self.tools / name).symlink_to(real)
@@ -204,7 +237,7 @@ class Box(unittest.TestCase):
         os.environ.update(GIT_ENV)
         os.environ.update({"HOME": str(self.home), "FAKE_STATE": str(self.state_path), "FAKE_LOG": str(self.log),
                            "FAKE_ACTUAL": str(self.fakes / "actual"), "PATH": self.path()})
-        self.save()
+        self.city_runs("codex")
         self.install_cli(self.bin)
         self.install_plugin()
         self.trust()
@@ -256,6 +289,25 @@ class Box(unittest.TestCase):
         self.log.unlink()
         self.load()
 
+    def city_runs(self, *families):
+        """Give the city one agent per built-in family, each through a custom provider based on it."""
+        config = self.state["gc_config"]
+        config["Agents"] = [{"Name": f"{f}-agent", "Provider": f"{f}-builder"} for f in families]
+        config["Providers"] = {}
+        for f in families:
+            config["Providers"][f] = {"Base": f"builtin:{f}", "Command": ""}
+            config["Providers"][f"{f}-builder"] = {"Base": f, "Command": ""}
+        self.save()
+
+    def claude(self, *argv):
+        subprocess.run([str(self.fakes / "claude"), *argv], env=dict(os.environ), check=True, capture_output=True)
+        self.log.unlink()
+        self.load()
+
+    def install_claude_plugin(self):
+        self.claude("plugin", "marketplace", "add", "actual-software/actual-plugin")
+        self.claude("plugin", "install", "actual@actual-ai", "--scope", "user")
+
     def install_plugin(self):
         self.state["codex_plugin"] = True
         self.save()
@@ -269,7 +321,7 @@ class Box(unittest.TestCase):
 
     def set_agent_config(self):
         self.state.setdefault("configs", {})[str(self.agents)] = {
-            "runner": "codex-cli", "telemetry.enabled": "false", "update_check.enabled": "false"}
+            "telemetry.enabled": "false", "update_check.enabled": "false"}
         self.agents.mkdir(parents=True, exist_ok=True)
         (self.agents / "config.yaml").write_text("written by the test\n", encoding="utf-8")
         self.save()
@@ -282,11 +334,12 @@ class Box(unittest.TestCase):
         (self.rig / "README.md").write_text("ascii art\n", encoding="utf-8")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "seed")
-        (self.rig / ".actual" / "rules").mkdir(parents=True)
-        sample = FIXTURES / "rules" / "0001-ascii-art.md"
-        (self.rig / ".actual" / "rules" / sample.name).write_text(sample.read_text(encoding="utf-8"), encoding="utf-8")
+        for folder in ("docs/adr", ".actual/rules"):
+            (self.rig / folder).mkdir(parents=True)
+            for sample in (SAMPLE / folder).glob("*.md"):
+                (self.rig / folder / sample.name).write_text(sample.read_text(encoding="utf-8"), encoding="utf-8")
         if commit:
-            self.git("add", ".actual/rules")
+            self.git("add", "docs/adr", ".actual/rules")
             self.git("commit", "-q", "-m", "check changes against the decision records")
 
     def check(self, *extra):
@@ -304,8 +357,10 @@ class CheckTests(Box):
         self.assertEqual(out.splitlines()[0], "ready: CLI, plugin and agent settings in place; checks on for ascii-art")
         self.assertIn("actual 0.21.0 at", out)
         self.assertIn("plugin 3.7.6 needs 0.20.0 or newer", out)
-        self.assertIn("ascii-art: 1 ADR, 3 rules under the checks", out)
-        self.assertIn(f"the agents' CLI config in {self.agents} runs checks on codex-cli", out)
+        self.assertIn("ascii-art: 1 ADR, 13 rules under the checks", out)
+        self.assertIn(f"the agents' CLI config in {self.agents} has telemetry and update checks off", out)
+        self.assertIn("note  each agent's checks run on its own CLI and default model", out)
+        self.assertEqual(self.calls("claude"), [])  # a Codex-only city reads nothing of Claude Code
 
     def test_every_cli_call_has_the_update_check_off(self):
         self.check()
@@ -314,8 +369,11 @@ class CheckTests(Box):
         self.assertTrue(all(c["no_update"] == "1" for c in calls), calls)
 
     def test_the_check_installs_and_writes_nothing(self):
+        self.city_runs("claude", "codex")
+        self.install_claude_plugin()
         self.check()
         self.assertEqual(self.calls("npm") + self.calls("brew") + self.calls("codex") + self.calls("sudo"), [])
+        self.assertEqual([c["argv"] for c in self.calls("claude")], [["plugin", "list", "--json"]])
         self.assertFalse(any(c["argv"][:2] in (["config", "set"], ["plugin", "update"]) for c in self.calls("actual")))
 
     def test_missing_cli_fails_and_names_the_fix(self):
@@ -401,7 +459,7 @@ class CheckTests(Box):
         self.assertIn("actual logout", out)
 
     def test_city_settings_warn_when_missing(self):
-        self.state["gc_config"]["Workspace"] = {"Env": {}}
+        self.state["gc_config"]["Workspace"]["Env"] = {}
         self.state["gc_config"]["AgentDefaults"] = {"AppendFragments": ["pii-guard"]}
         code, out = self.check()
         self.assertEqual(code, 1, out)
@@ -429,7 +487,7 @@ class CheckTests(Box):
         self.state["gc_config"]["Workspace"]["Env"]["ACTUAL_CONFIG_DIR"] = "$HOME/.actualai/fresh"
         code, out = self.check()
         self.assertEqual(code, 1, out)
-        self.assertIn("lacks runner codex-cli, telemetry.enabled false, update_check.enabled false", out)
+        self.assertIn("lacks telemetry.enabled false, update_check.enabled false", out)
         self.assertIn("--fix", out.splitlines()[0])
         self.assertFalse((self.home / ".actualai" / "fresh").exists())
 
@@ -438,6 +496,12 @@ class CheckTests(Box):
         code, out = self.check()
         self.assertEqual(code, 0, out)
         self.assertIn("note  agents' checks ask gpt-6-astra", out)
+
+    def test_a_pinned_runner_is_reported_not_required(self):
+        self.fake("config", "set", "runner", "codex-cli", config_dir=self.agents)
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("note  the agents' CLI config pins runner codex-cli, so every agent's checks run on it", out)
 
     def test_signed_in_agents_warn(self):
         self.state["signed_in"] = [str(self.agents)]
@@ -497,6 +561,107 @@ class CheckTests(Box):
         self.assertTrue(done.stdout.startswith("not ready: actual 0.19.1 is older than 0.20.0"), done.stdout)
 
 
+class ClaudeCheckTests(Box):
+    """A city whose agents run Claude Code, with the plugin installed for the user and turned on."""
+
+    def setUp(self):
+        super().setUp()
+        self.city_runs("claude")
+        self.install_claude_plugin()
+
+    def test_a_claude_city_passes_without_codex(self):
+        (self.bin / "codex").unlink()
+        (self.home / ".codex" / "hooks.json").unlink()
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok    plugin 3.7.6 in Claude Code, installed for your user and turned on", out)
+        self.assertIn("plugin 3.7.6 needs 0.20.0 or newer", out)
+        self.assertNotIn("hooks.json", out)
+
+    def test_no_plugin_fails_and_names_the_fix(self):
+        self.state.pop("claude_plugin")
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("the Actual plugin isn't installed in Claude Code, so", out.splitlines()[0])
+        self.assertIn("--fix", out.splitlines()[0])
+
+    def test_a_project_only_install_fails(self):
+        self.state["claude_plugin"]["scope"] = "project"
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("is installed in Claude Code only at project scope, which reaches one project", out)
+
+    def test_a_turned_off_plugin_fails(self):
+        self.state["claude_plugin"]["enabled"] = False
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("the Actual plugin is turned off in Claude Code", out)
+        self.assertIn("--fix", out.splitlines()[0])
+
+    def test_a_missing_copy_fails(self):
+        self.state["plugin_version"] = "9.9.9"  # Claude Code lists a copy that isn't on disk
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("which doesn't exist: claude plugin uninstall actual@actual-ai", out)
+
+    def test_an_unreadable_plugin_list_fails(self):
+        self.state["claude_list_fails"] = True
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("claude plugin list --json failed (plugin list failed)", out)
+
+    def test_missing_claude_fails(self):
+        (self.bin / "claude").unlink()
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("Claude Code isn't on PATH", out)
+
+    def test_the_floor_comes_from_the_claude_copy(self):
+        self.state.update(min_cli="0.22.0", plugin_version="3.8.0")
+        self.save()
+        self.install_claude_plugin()
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertIn("actual 0.21.0 is older than 0.22.0 (plugin 3.8.0 needs 0.22.0 or newer)", out)
+
+    def test_a_city_running_both_checks_both(self):
+        self.city_runs("claude", "codex")
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("plugin 3.7.6 in Claude Code", out)
+        self.assertIn("plugin 3.7.6 in Codex, its hooks in", out)
+
+    def test_a_city_running_neither_warns(self):
+        self.city_runs("gemini")
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("none of the city's agents runs Claude Code or Codex", out)
+        self.assertEqual(self.calls("claude") + self.calls("codex"), [])
+
+    def test_agents_on_other_providers_are_a_note(self):
+        self.city_runs("claude", "gemini")
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("note  1 agent(s) run neither Claude Code nor Codex, so the plugin can't check their changes: "
+                      "gemini-agent", out)
+
+    def test_the_workspace_provider_covers_agents_without_one(self):
+        config = self.state["gc_config"]
+        config["Agents"] = [{"Name": "mayor", "Provider": ""}]
+        config["Workspace"]["Provider"] = "claude"
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("plugin 3.7.6 in Claude Code", out)
+
+    def test_with_no_city_each_agent_on_path_is_checked(self):
+        (self.city / "city.toml").unlink()
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("plugin 3.7.6 in Claude Code", out)
+        self.assertIn("plugin 3.7.6 in Codex", out)
+        self.assertIn("no city found", out)
+
+
 class FixTests(Box):
     """The fix starts from a machine with neither the CLI nor the plugin, unless a test says otherwise."""
 
@@ -504,7 +669,7 @@ class FixTests(Box):
         super().setUp()
         self.remove_cli()
         (self.home / ".codex" / "hooks.json").unlink()
-        for name in ("marketplace", "codex_plugin"):
+        for name in ("marketplace", "codex_plugin", "claude_marketplace", "claude_plugin"):
             self.state.pop(name, None)
         self.state["configs"].pop(str(self.agents), None)
         (self.agents / "config.yaml").unlink()
@@ -521,9 +686,10 @@ class FixTests(Box):
         return code, out.getvalue()
 
     def ran(self):
-        """The calls that change something: every stand-in call but the CLI's reads."""
+        """The calls that change something: every stand-in call but the reads of the CLI and Claude Code."""
         return [[c["tool"]] + c["argv"] for c in self.calls()
-                if c["tool"] != "actual" or c["argv"][:2] in (["plugin", "update"], ["config", "set"])]
+                if (c["tool"] != "actual" or c["argv"][:2] in (["plugin", "update"], ["config", "set"]))
+                and c["argv"][:2] != ["plugin", "list"]]
 
     def test_npm_installs_into_your_own_folder_then_the_plugin_then_the_agents_config(self):
         code, out = self.fix()
@@ -534,7 +700,6 @@ class FixTests(Box):
             ["codex", "plugin", "marketplace", "add", "actual-software/actual-plugin"],
             ["codex", "plugin", "add", "actual@actual-ai"],
             ["actual", "plugin", "update", "--agent", "codex"],
-            ["actual", "config", "set", "runner", "codex-cli"],
             ["actual", "config", "set", "telemetry.enabled", "false"],
             ["actual", "config", "set", "update_check.enabled", "false"],
         ])
@@ -592,6 +757,52 @@ class FixTests(Box):
         self.assertIn("so the fix leaves it: actual self-update", out)
         self.assertEqual(self.calls("npm") + self.calls("brew") + self.calls("codex"), [])
 
+    def test_a_claude_city_installs_through_claude_code(self):
+        self.city_runs("claude")
+        (self.bin / "codex").unlink()  # a Claude Code city needs no Codex
+        code, out = self.fix()
+        self.assertEqual(code, 0, out)
+        prefix = str(self.home / ".local")
+        self.assertEqual(self.ran(), [
+            ["npm", "install", "--global", "--prefix", prefix, "@actualai/actual"],
+            ["claude", "plugin", "marketplace", "add", "actual-software/actual-plugin"],
+            ["claude", "plugin", "install", "actual@actual-ai", "--scope", "user"],
+            ["actual", "config", "set", "telemetry.enabled", "false"],
+            ["actual", "config", "set", "update_check.enabled", "false"],
+        ])
+        self.assertIn("fix for Claude Code (log:", out.splitlines()[0])
+        os.environ["PATH"] = self.path(self.home / ".local" / "bin")
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok    plugin 3.7.6 in Claude Code, installed for your user and turned on", out)
+
+    def test_a_city_running_both_gets_both(self):
+        self.city_runs("claude", "codex")
+        code, out = self.fix()
+        self.assertEqual(code, 0, out)
+        plugin_steps = [r[:3] for r in self.ran() if r[0] in ("claude", "codex")]
+        self.assertEqual(plugin_steps, [["claude", "plugin", "marketplace"], ["claude", "plugin", "install"],
+                                        ["codex", "plugin", "marketplace"], ["codex", "plugin", "add"]])
+        os.environ["PATH"] = self.path(self.home / ".local" / "bin")
+        self.assertEqual(self.check()[0], 0)
+
+    def test_a_turned_off_claude_plugin_is_only_turned_on(self):
+        self.city_runs("claude")
+        self.install_cli(self.bin)
+        self.install_claude_plugin()
+        self.state["claude_plugin"]["enabled"] = False
+        self.set_agent_config()
+        code, out = self.fix()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.ran(), [["claude", "plugin", "enable", "actual@actual-ai", "--scope", "user"]])
+
+    def test_a_city_running_neither_installs_nothing(self):
+        self.city_runs("gemini")
+        code, out = self.fix()
+        self.assertEqual(code, 1, out)
+        self.assertIn("none of the city's agents runs Claude Code or Codex", out)
+        self.assertEqual(self.ran(), [])
+
     def test_nothing_missing_means_nothing_installed(self):
         self.install_cli(self.bin)
         self.state.update(codex_plugin=True)
@@ -638,7 +849,10 @@ class FixTests(Box):
 
 
 class FixtureTests(unittest.TestCase):
-    """The sample pair: one diff breaks ART-2 of the sample decision and nothing else, one breaks nothing."""
+    """The sample rig's decision, in the two files `actual adr create` writes, and the diffs it judges.
+
+    One diff breaks the decision's width rule and nothing else; the other breaks nothing.
+    """
 
     def art(self, name):
         lines = (FIXTURES / name).read_text(encoding="utf-8").splitlines()
@@ -647,10 +861,39 @@ class FixtureTests(unittest.TestCase):
         start, end = added.index("```text"), len(added) - 1 - added[::-1].index("```")
         return added, added[start + 1:end]
 
-    def test_the_sample_decision_names_the_rules(self):
-        text = (FIXTURES / "rules" / "0001-ascii-art.md").read_text(encoding="utf-8")
-        for rule in ("ART-1", "ART-2", "ART-3"):
-            self.assertIn(f"**{rule}**", text)
+    def parse(self, folder):
+        [path] = sorted((SAMPLE / folder).glob("*.md"))
+        text = path.read_text(encoding="utf-8")
+        head, body = text.split("\n---\n", 1)
+        self.assertTrue(head.startswith("---\nversion: 2\n"), path)
+        return path, head, body
+
+    def test_the_decision_and_its_rule_file_agree(self):
+        doc, doc_head, doc_body = self.parse("docs/adr")
+        rules, rules_head, rules_body = self.parse(".actual/rules")
+        adr_id = re.search(r"^    adr_id: (\S+)$", doc_head, re.M).group(1)
+        self.assertTrue(doc.name.startswith(adr_id + "-"), doc.name)
+        self.assertIn(f"    adr_id: {adr_id}\n    status: accepted\n", doc_head)
+        self.assertIn(f"    adr_id: {adr_id}\n    status: accepted\n", rules_head)
+        self.assertIn(f"      path: docs/adr/{doc.name}\n", rules_head)
+        for head in (doc_head, rules_head):
+            self.assertIn("  scope:\n    root: .\n    paths:\n      - ascii/**", head)
+        decided = re.findall(r"^\d+\. (MUST: .+)$", doc_body.split("## Decision\n", 1)[1].split("\n## ")[0], re.M)
+        listed = re.findall(r"^- \*\*(R-[0-9A-F]{8}-\d{3})\*\* (.+)$", rules_body, re.M)
+        self.assertEqual(len(decided), 13)
+        self.assertEqual([statement for _, statement in listed], decided)
+        prefix = "R-" + adr_id.split("-")[0].upper()
+        self.assertEqual([rule for rule, _ in listed], [f"{prefix}-{n:03d}" for n in range(1, 14)])
+
+    def test_the_decision_has_every_section(self):
+        _, _, body = self.parse("docs/adr")
+        self.assertEqual(re.findall(r"^## (.+)$", body, re.M),
+                         ["Context", "Decision", "Rationale", "Consequences", "References"])
+        self.assertRegex(body, r"\nStatus: accepted\nDate: \d{4}-\d{2}-\d{2}\nDeciders: .+\n")
+
+    def test_the_width_rule_is_the_one_too_wide_breaks(self):
+        _, _, body = self.parse(".actual/rules")
+        self.assertRegex(body, r"\*\*R-[0-9A-F]{8}-009\*\* MUST: The ASCII art is at most 40 columns wide")
 
     def test_too_wide_breaks_only_the_width(self):
         added, art = self.art("too-wide.diff")
@@ -668,11 +911,48 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(added[-2:], self.art("too-wide.diff")[0][-2:])  # the same two-line rhyme
 
 
+class ProviderFamilyTests(unittest.TestCase):
+    """provider_family follows a custom provider's base the way gc's BuiltinFamily does."""
+
+    PROVIDERS = {
+        "claude": {"Base": "builtin:claude"},
+        "claude-builder": {"Base": "claude"},
+        "fast": {"Base": "provider:claude-builder"},
+        "codex": {"Base": None},
+        "wrapper": {"Base": None, "Command": "codex"},
+        "opted-out": {"Base": ""},
+        "loop-a": {"Base": "provider:loop-b"},
+        "loop-b": {"Base": "provider:loop-a"},
+    }
+
+    def family(self, name):
+        return doctor.provider_family(name, self.PROVIDERS)
+
+    def test_bases_lead_to_the_built_in(self):
+        self.assertEqual(self.family("claude"), "claude")
+        self.assertEqual(self.family("claude-builder"), "claude")
+        self.assertEqual(self.family("fast"), "claude")
+
+    def test_no_base_keeps_a_built_in_name_or_command(self):
+        self.assertEqual(self.family("codex"), "codex")
+        self.assertEqual(self.family("wrapper"), "codex")
+
+    def test_others_are_neither(self):
+        for name in ("opted-out", "loop-a", "gemini", ""):
+            self.assertNotIn(self.family(name), doctor.HOSTS, name)
+
+
 class FragmentTests(unittest.TestCase):
+    def setUp(self):
+        self.text = (PACK / "template-fragments" / "actual-guardrails.template.md").read_text(encoding="utf-8")
+
     def test_fragment_name_matches_the_append_line(self):
-        text = (PACK / "template-fragments" / "actual-guardrails.template.md").read_text(encoding="utf-8")
-        self.assertTrue(text.startswith('{{ define "actual-guardrails" -}}'))
+        self.assertTrue(self.text.startswith('{{ define "actual-guardrails" -}}'))
         self.assertEqual(doctor.FRAGMENT, "actual-guardrails")
+
+    def test_fragment_names_the_install_steps(self):
+        self.assertIn(doctor.FIX_COMMAND, self.text)
+        self.assertIn("https://docs.actual.ai/install-plugin", self.text)
 
 
 if __name__ == "__main__":

@@ -4,13 +4,16 @@
     actual_doctor.py check [--city DIR] [--json]   what doctor/setup/run.sh runs
     actual_doctor.py fix [--city DIR]              what doctor/setup/fix.sh runs
 
-The Actual AI plugin checks a Codex turn's changes against a rig's architecture
-decision records with the Actual CLI. Each piece of that setup fails quietly on
-its own: Codex starts and the agent works as before, with nothing checked. So
-the check reads each piece where it lives:
+The Actual AI plugin checks a Claude Code or Codex turn's changes against a
+rig's architecture decision records with the Actual CLI. Each piece of that
+setup fails quietly on its own: the agent starts and works as before, with
+nothing checked. So the check reads each piece where it lives, for each of
+Claude Code and Codex that the city's agents run (gc's provider for each agent,
+followed to its built-in family):
 
 * the Actual CLI on PATH, at or above the version the installed plugin needs;
-* the plugin's hooks in Codex's hooks.json, and the plugin copy they run;
+* in Claude Code, the plugin installed for your user and turned on;
+* in Codex, the plugin's hooks in Codex's hooks.json, and the copy they run;
 * your own CLI's Actual AI sign-in;
 * the city's agent settings: ACTUAL_UNATTENDED, the actual-guardrails
   fragment, and a CLI config folder of the agents' own, with its settings;
@@ -23,10 +26,10 @@ its update check off, so a doctor run never upgrades anything.
 
 The fix installs only what the check finds missing, never with sudo and never
 waiting on a terminal: the CLI (Homebrew where it's installed, otherwise npm
-into ~/.local), then the plugin through Codex's own plugin commands and
-`actual plugin update`, then the agents' CLI config. It never edits city.toml.
-Each install and config command it runs goes to a log in the city, with its
-output.
+into ~/.local), then the plugin through each agent's own plugin commands (and
+`actual plugin update` for Codex's hooks), then the agents' CLI config. It never
+edits city.toml. Each install and config command it runs goes to a log in the
+city, with its output.
 
 Standard library only, so Apple's Python 3.9 runs it.
 """
@@ -43,7 +46,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 Version = Tuple[int, int, int]
 
@@ -51,14 +54,18 @@ Version = Tuple[int, int, int]
 # installed plugin can be read.
 FALLBACK_MIN_CLI: Version = (0, 20, 0)
 FRAGMENT = "actual-guardrails"
-RUNNER = "codex-cli"
 BREW_FORMULA = "actual-software/actual/actual"
 NPM_PACKAGE = "@actualai/actual"
 MARKETPLACE_SOURCE = "actual-software/actual-plugin"
 PLUGIN = "actual@actual-ai"
+# The agents the plugin runs in, by gc's built-in provider family.
+CLAUDE, CODEX = "claude", "codex"
+HOSTS = {CLAUDE: "Claude Code", CODEX: "Codex"}
 # What the agents' own CLI config holds. Update checks stay off so an agent
 # session never upgrades the CLI or rewrites the hooks.json it shares with you.
-AGENT_SETTINGS = (("runner", RUNNER), ("telemetry.enabled", "false"), ("update_check.enabled", "false"))
+# No runner: with none set, the CLI judges a check with the agent's own CLI
+# first (claude in Claude Code, codex in Codex), so one folder serves both.
+AGENT_SETTINGS = (("telemetry.enabled", "false"), ("update_check.enabled", "false"))
 SUGGESTED_AGENT_DIR = "$HOME/.actualai/agents"
 CHECK_TIMEOUT = 30
 INSTALL_TIMEOUT = 540
@@ -205,6 +212,67 @@ class Cli:
         return True
 
 
+def copy_version(root: Optional[Path], manifest: str) -> Optional[str]:
+    """The version in a plugin copy's manifest (.claude-plugin or .codex-plugin)."""
+    try:
+        data = json.loads((root / manifest / "plugin.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return str(data.get("version")) if isinstance(data, dict) and data.get("version") else None
+
+
+def copy_min_cli(root: Optional[Path]) -> Optional[Version]:
+    """The oldest CLI a plugin copy's hooks support, from its MIN_CLI_VERSION line."""
+    try:
+        text = (root / "hooks" / "lib" / "bootstrap.sh").read_text(encoding="utf-8")
+    except (OSError, TypeError):
+        return None
+    m = re.search(r"^MIN_CLI_VERSION=[\"']?(\d+\.\d+\.\d+)", text, re.MULTILINE)
+    return parse_version(m.group(1)) if m else None
+
+
+class ClaudePlugin:
+    """The plugin as `claude plugin list` reports it: installed for your user, turned on, its copy on disk."""
+
+    def __init__(self, path_env: Optional[str] = None) -> None:
+        self.claude = shutil.which("claude", path=path_env)
+        self.entry: Optional[dict] = None
+        self.other_scopes: List[str] = []
+        self.error = ""
+        if self.claude is None:
+            return
+        env = dict(os.environ, PATH=path_env) if path_env else None
+        code, out, err = run([self.claude, "plugin", "list", "--json"], env=env)
+        try:
+            listed = json.loads(out) if code == 0 else None
+        except ValueError:
+            listed = None
+        if not isinstance(listed, list):
+            self.error = last_line(err, code) if code else "it printed no list"
+            return
+        for item in listed:
+            if isinstance(item, dict) and item.get("id") == PLUGIN:
+                if item.get("scope") == "user":
+                    self.entry = item
+                else:
+                    self.other_scopes.append(str(item.get("scope")))
+
+    @property
+    def root(self) -> Optional[Path]:
+        path = (self.entry or {}).get("installPath")
+        return Path(str(path)) if path else None
+
+    def ready(self) -> bool:
+        return bool(self.entry and self.entry.get("enabled") and self.root and self.root.is_dir())
+
+    def plugin_version(self) -> Optional[str]:
+        listed = (self.entry or {}).get("version")
+        return copy_version(self.root, ".claude-plugin") or (str(listed) if listed else None)
+
+    def min_cli(self) -> Optional[Version]:
+        return copy_min_cli(self.root)
+
+
 def codex_home() -> Path:
     given = os.environ.get("CODEX_HOME")
     return Path(given).expanduser() if given else Path.home() / ".codex"
@@ -239,20 +307,10 @@ class Hooks:
                     return
 
     def plugin_version(self) -> Optional[str]:
-        try:
-            data = json.loads((self.current / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            return None
-        return str(data.get("version")) if isinstance(data, dict) and data.get("version") else None
+        return copy_version(self.current, ".codex-plugin")
 
     def min_cli(self) -> Optional[Version]:
-        """The oldest CLI the plugin copy's hooks support, from its MIN_CLI_VERSION line."""
-        try:
-            text = (self.current / "hooks" / "lib" / "bootstrap.sh").read_text(encoding="utf-8")
-        except (OSError, TypeError):
-            return None
-        m = re.search(r"^MIN_CLI_VERSION=[\"']?(\d+\.\d+\.\d+)", text, re.MULTILINE)
-        return parse_version(m.group(1)) if m else None
+        return copy_min_cli(self.current)
 
 
 def trusted(config_text: str, key: str) -> bool:
@@ -279,6 +337,28 @@ def find_city(given: Optional[str]) -> Optional[Path]:
         if (city / "city.toml").is_file():
             return city
     return None
+
+
+def provider_family(name: str, providers: Dict[str, dict], seen: Tuple[str, ...] = ()) -> str:
+    """A provider's built-in family, walked the way gc's BuiltinFamily walks a custom provider's base.
+
+    "builtin:X" names built-in X, "provider:X" the city's provider X, and a bare X the city's provider X
+    (itself excluded) before built-in X. Only the claude and codex families matter here, so any other
+    name comes back as itself and reads as neither.
+    """
+    spec = providers.get(name) if name not in seen else None
+    if not isinstance(spec, dict):
+        return name
+    base = spec.get("Base")
+    if base is None:
+        command = str(spec.get("Command") or "")
+        return name if name in HOSTS or command not in HOSTS else command
+    base = str(base).strip()
+    if base.startswith("builtin:"):
+        return base[len("builtin:"):]
+    if base.startswith("provider:"):
+        return provider_family(base[len("provider:"):], providers, seen + (name,))
+    return provider_family(base, providers, seen + (name,)) if base else ""
 
 
 def city_config(city: Path) -> Tuple[Optional[dict], str]:
@@ -327,6 +407,22 @@ class City:
                 found.append((str(rig["Name"]), Path(str(rig["Path"]))))
         return found
 
+    def hosts(self) -> Tuple[List[str], List[str]]:
+        """The plugin's agents (CLAUDE, CODEX) that the city's agents run, and the agents running neither."""
+        config = self.config or {}
+        workspace = config.get("Workspace") or {}
+        providers = config.get("Providers") or {}
+        agents = [a for a in config.get("Agents") or [] if isinstance(a, dict)] or [{"Name": "workspace"}]
+        found, others = set(), []
+        for agent in agents:
+            name = "" if agent.get("StartCommand") else str(agent.get("Provider") or workspace.get("Provider") or "")
+            family = provider_family(name, providers if isinstance(providers, dict) else {})
+            if family in HOSTS:
+                found.add(family)
+            else:
+                others.append(str(agent.get("Name") or "?"))
+        return [h for h in HOSTS if h in found], others
+
     def agent_dir(self) -> Tuple[Optional[str], str]:
         """The agents' CLI config folder from [workspace.env], expanded, or why it's unusable."""
         raw = self.env().get("ACTUAL_CONFIG_DIR", "").strip()
@@ -340,29 +436,30 @@ class City:
         return value, ""
 
 
-def floor_for(hooks: Hooks) -> Tuple[Version, str]:
-    """The CLI version the installed plugin needs, and where that number came from."""
-    version = hooks.plugin_version()
-    floor = hooks.min_cli()
-    if floor and version:
+def floor_for(copies: List[Union[ClaudePlugin, Hooks]]) -> Tuple[Version, str]:
+    """The CLI version the installed plugin copies need (the highest), and where that number came from."""
+    floors = [(copy.min_cli(), copy.plugin_version()) for copy in copies]
+    known = [(floor, version) for floor, version in floors if floor]
+    if not known:
+        return FALLBACK_MIN_CLI, f"the plugin's hooks need {shown(FALLBACK_MIN_CLI)} or newer"
+    floor, version = max(known, key=lambda pair: pair[0])
+    if version:
         return floor, f"plugin {version} needs {shown(floor)} or newer"
-    if floor:
-        return floor, f"the plugin needs {shown(floor)} or newer"
-    return FALLBACK_MIN_CLI, f"the plugin's hooks need {shown(FALLBACK_MIN_CLI)} or newer"
+    return floor, f"the plugin needs {shown(floor)} or newer"
 
 
 # --- the check --------------------------------------------------------------
 
 
-def check_cli(cli: Cli, hooks: Hooks) -> List[Finding]:
-    floor, why = floor_for(hooks)
+def check_cli(cli: Cli, copies: List[Union[ClaudePlugin, Hooks]]) -> List[Finding]:
+    floor, why = floor_for(copies)
     if cli.path is None:
         return [Finding(FAIL, "the Actual CLI isn't installed", fixable=True)]
     if cli.version is None:
         return [Finding(FAIL, f"{cli.path} --version gave no version ({cli.error})")]
     if not cli.on_path:
         return [Finding(FAIL, f"actual {shown(cli.version)} is in {Path(cli.path).parent}, which isn't on PATH, so "
-                              "Codex's hooks can't find it: add it to PATH in your shell profile, open a new "
+                              "the plugin's hooks can't find it: add it to PATH in your shell profile, open a new "
                               "terminal, and restart the city so its sessions get the new PATH")]
     if cli.version < floor:
         fixable = cli.channel == "homebrew" or cli.in_local_prefix()
@@ -371,7 +468,29 @@ def check_cli(cli: Cli, hooks: Hooks) -> List[Finding]:
     return [Finding(OK, f"actual {shown(cli.version)} at {cli.path}{installed}; {why}")]
 
 
-def check_plugin(hooks: Hooks) -> List[Finding]:
+def check_claude(plugin: ClaudePlugin) -> List[Finding]:
+    if plugin.claude is None:
+        return [Finding(FAIL, "Claude Code isn't on PATH, and the plugin runs inside Claude Code: install it first")]
+    if plugin.error:
+        return [Finding(FAIL, f"couldn't read Claude Code's plugins: claude plugin list --json failed "
+                              f"({plugin.error})")]
+    if plugin.entry is None:
+        if plugin.other_scopes:
+            scopes = ", ".join(plugin.other_scopes)
+            why = f"is installed in Claude Code only at {scopes} scope, which reaches one project"
+        else:
+            why = "isn't installed in Claude Code"
+        return [Finding(FAIL, f"the Actual plugin {why}, so Claude Code agents' changes aren't checked", fixable=True)]
+    if not plugin.entry.get("enabled"):
+        return [Finding(FAIL, "the Actual plugin is turned off in Claude Code, so it checks nothing", fixable=True)]
+    if not plugin.root or not plugin.root.is_dir():
+        return [Finding(FAIL, f"Claude Code lists the plugin at {plugin.root}, which doesn't exist: "
+                              f"claude plugin uninstall {PLUGIN}, then run the fix")]
+    return [Finding(OK, f"plugin {plugin.plugin_version() or '(version unknown)'} in Claude Code, installed for "
+                        "your user and turned on")]
+
+
+def check_codex(hooks: Hooks) -> List[Finding]:
     if shutil.which("codex") is None:
         return [Finding(FAIL, "Codex isn't on PATH, and the plugin runs inside Codex: install Codex first")]
     if not hooks.readable:
@@ -401,8 +520,8 @@ def check_sign_in(cli: Cli) -> List[Finding]:
         return [Finding(OK, "your own CLI is signed out of Actual AI, so checks and decisions stay local")]
     if code == 0:
         return [Finding(WARN, "your own CLI is signed in to Actual AI, so any checkout holding decisions that you "
-                              "open in Codex is added to your Actual AI organization by itself: actual logout "
-                              "keeps everything local")]
+                              "open in Claude Code or Codex is added to your Actual AI organization by itself: "
+                              "actual logout keeps everything local")]
     return [Finding(NOTE, f"couldn't tell whether your own CLI is signed in ({last_line(err, code)})")]
 
 
@@ -436,13 +555,17 @@ def check_agents(city: City, cli: Optional[Cli]) -> List[Finding]:
     if missing:
         found.append(Finding(WARN, f"the agents' CLI config in {folder} lacks {', '.join(missing)}", fixable=True))
     else:
-        found.append(Finding(OK, f"the agents' CLI config in {folder} runs checks on {RUNNER}, with telemetry "
-                                 "and update checks off"))
-        if values.get("model"):
-            found.append(Finding(NOTE, f"agents' checks ask {values['model']}"))
+        found.append(Finding(OK, f"the agents' CLI config in {folder} has telemetry and update checks off"))
+        runner, model = values.get("runner"), values.get("model")
+        if runner:
+            found.append(Finding(NOTE, f"the agents' CLI config pins runner {runner}, so every agent's checks run "
+                                       f"on it{', asking ' + model if model else ''}"))
+        elif model:
+            found.append(Finding(NOTE, f"agents' checks ask {model}"))
         else:
-            found.append(Finding(NOTE, "agents' checks use Codex's default model; "
-                                       f"ACTUAL_CONFIG_DIR=\"{folder}\" actual config set model <name> picks one"))
+            found.append(Finding(NOTE, "each agent's checks run on its own CLI and default model (claude in Claude "
+                                       f"Code, codex in Codex); ACTUAL_CONFIG_DIR=\"{folder}\" actual config set "
+                                       "model <name> picks one model for all"))
     if Path(folder, "config.yaml").is_file():
         code, _, _ = run([cli.path or "actual", "whoami"], env=cli_env(folder))
         if code == 0:
@@ -509,11 +632,38 @@ def check_rigs(city: City, cli: Cli) -> List[Finding]:
     return found
 
 
-def survey(city_given: Optional[str]) -> Tuple[List[Finding], Cli, Hooks, City]:
-    hooks = Hooks()
-    cli = Cli()
+def plugin_hosts(city: City, path_env: Optional[str] = None) -> Tuple[List[str], List[str]]:
+    """Where to set the plugin up: the agents the city runs, or with no readable city, those on PATH."""
+    if city.config is not None:
+        return city.hosts()
+    return [h for h in HOSTS if shutil.which(h, path=path_env)], []
+
+
+def check_hosts(city: City, hosts: List[str], others: List[str]) -> List[Finding]:
+    if not hosts:
+        if city.config is None:
+            return [Finding(FAIL, "neither Claude Code nor Codex is on PATH, and the plugin runs inside one of them")]
+        return [Finding(WARN, "none of the city's agents runs Claude Code or Codex, the two agents the plugin works "
+                              "in, so no change is checked")]
+    if others:
+        names = ", ".join(others[:3]) + (", …" if len(others) > 3 else "")
+        return [Finding(NOTE, f"{len(others)} agent(s) run neither Claude Code nor Codex, so the plugin can't check "
+                              f"their changes: {names}")]
+    return []
+
+
+def survey(city_given: Optional[str]) -> List[Finding]:
     city = City(city_given)
-    findings = check_cli(cli, hooks) + check_plugin(hooks)
+    hosts, others = plugin_hosts(city)
+    claude = ClaudePlugin() if CLAUDE in hosts else None
+    codex = Hooks() if CODEX in hosts else None
+    cli = Cli()
+    findings = check_cli(cli, [copy for copy in (claude, codex) if copy is not None])
+    if claude is not None:
+        findings += check_claude(claude)
+    if codex is not None:
+        findings += check_codex(codex)
+    findings += check_hosts(city, hosts, others)
     works = cli.version is not None
     if works:
         findings += check_sign_in(cli)
@@ -525,7 +675,7 @@ def survey(city_given: Optional[str]) -> Tuple[List[Finding], Cli, Hooks, City]:
             findings += check_rigs(city, cli)
         else:
             findings.append(Finding(NOTE, "the rigs weren't checked, since the CLI can't run"))
-    return findings, cli, hooks, city
+    return findings
 
 
 def summarize(findings: List[Finding]) -> Tuple[int, str]:
@@ -542,7 +692,7 @@ def summarize(findings: List[Finding]) -> Tuple[int, str]:
 
 
 def check(city_given: Optional[str], as_json: bool) -> int:
-    findings, _, _, _ = survey(city_given)
+    findings = survey(city_given)
     code, summary = summarize(findings)
     if as_json:
         print(json.dumps({"exit": code, "summary": summary,
@@ -603,8 +753,8 @@ def install_env() -> Dict[str, str]:
     return env
 
 
-def fix_cli(log: FixLog, env: Dict[str, str], hooks: Hooks) -> Optional[Cli]:
-    floor, why = floor_for(hooks)
+def fix_cli(log: FixLog, env: Dict[str, str], copies: List[Union[ClaudePlugin, Hooks]]) -> Optional[Cli]:
+    floor, why = floor_for(copies)
     cli = Cli(env["PATH"])
     if cli.version is not None and cli.version >= floor:
         log.write(f"CLI: actual {shown(cli.version)} is in place ({why})")
@@ -641,7 +791,38 @@ def fix_cli(log: FixLog, env: Dict[str, str], hooks: Hooks) -> Optional[Cli]:
     return cli
 
 
-def fix_plugin(log: FixLog, env: Dict[str, str], cli: Cli) -> bool:
+def fix_claude(log: FixLog, env: Dict[str, str]) -> bool:
+    plugin = ClaudePlugin(env["PATH"])
+    if plugin.ready():
+        log.write(f"plugin: {plugin.plugin_version() or 'it is'} in Claude Code already")
+        return True
+    if plugin.claude is None:
+        log.write("plugin: Claude Code isn't on PATH; install Claude Code, then run the fix again")
+        return False
+    if plugin.error:
+        log.write(f"plugin: couldn't read Claude Code's plugins ({plugin.error})")
+        return False
+    if plugin.entry is None:
+        steps = [[plugin.claude, "plugin", "marketplace", "add", MARKETPLACE_SOURCE],
+                 [plugin.claude, "plugin", "install", PLUGIN, "--scope", "user"]]
+    elif not plugin.entry.get("enabled"):
+        steps = [[plugin.claude, "plugin", "enable", PLUGIN, "--scope", "user"]]
+    else:
+        log.write(f"plugin: Claude Code lists it at {plugin.root}, which doesn't exist, so it's left alone: "
+                  f"claude plugin uninstall {PLUGIN}, then run the fix again")
+        return False
+    for cmd in steps:
+        if not log.command(cmd, env):
+            return False
+    plugin = ClaudePlugin(env["PATH"])
+    if not plugin.ready():
+        log.write("plugin: Claude Code still doesn't list it installed for your user and turned on")
+        return False
+    log.write(f"plugin: {plugin.plugin_version() or 'installed'} in Claude Code, for your user")
+    return True
+
+
+def fix_codex(log: FixLog, env: Dict[str, str], cli: Cli) -> bool:
     hooks = Hooks()
     if hooks.key is not None and hooks.current is not None and hooks.current.is_dir():
         log.write(f"plugin: {hooks.plugin_version() or 'its hooks are'} in Codex already")
@@ -704,10 +885,19 @@ def fix(city_given: Optional[str]) -> int:
     city = City(city_given)
     log = FixLog(city)
     env = install_env()
+    hosts, _ = plugin_hosts(city, env["PATH"])
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    log.write(f"{stamp} actual:setup fix{' (log: ' + str(log.path) + ')' if log.path else ''}")
-    cli = fix_cli(log, env, Hooks())
-    ok = cli is not None and fix_plugin(log, env, cli)
+    names = " and ".join(HOSTS[h] for h in hosts) or "no agent"
+    log.write(f"{stamp} actual:setup fix for {names}{' (log: ' + str(log.path) + ')' if log.path else ''}")
+    if not hosts:
+        log.write("none of the city's agents runs Claude Code or Codex, so there's nothing to set up"
+                  if city.config is not None else "neither Claude Code nor Codex is on PATH, so there's nothing "
+                  "to set up")
+        return 1
+    cli = fix_cli(log, env, [ClaudePlugin(env["PATH"]) if h == CLAUDE else Hooks() for h in hosts])
+    ok = cli is not None
+    for host in hosts:
+        ok = ok and (fix_claude(log, env) if host == CLAUDE else fix_codex(log, env, cli))
     ok = ok and fix_agents(log, env, cli, city)
     if not ok:
         log.write("the fix stopped there; doctor/setup/help.md in the pack has each step to run by hand")
