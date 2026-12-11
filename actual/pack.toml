@@ -12,7 +12,8 @@
 #   2. A FIX for that check, which installs what's missing with no terminal
 #      and no sudo: the CLI (Homebrew, else npm into ~/.local), the plugin
 #      through Codex's plugin commands and `actual plugin update`, then the
-#      agents' own CLI config. It logs each command in the city.
+#      agents' own CLI config. It logs each install and config command
+#      in the city.
 #   3. A FRAGMENT, template-fragments/actual-guardrails.template.md, that
 #      tells agents a stopped turn means fix the change, since nobody is
 #      there to approve an exception.

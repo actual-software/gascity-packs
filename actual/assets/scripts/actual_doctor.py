@@ -25,7 +25,8 @@ The fix installs only what the check finds missing, never with sudo and never
 waiting on a terminal: the CLI (Homebrew where it's installed, otherwise npm
 into ~/.local), then the plugin through Codex's own plugin commands and
 `actual plugin update`, then the agents' CLI config. It never edits city.toml.
-Each command it runs goes to a log in the city, with its output.
+Each install and config command it runs goes to a log in the city, with its
+output.
 
 Standard library only, so Apple's Python 3.9 runs it.
 """

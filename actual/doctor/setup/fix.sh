@@ -1,7 +1,7 @@
 #!/bin/sh
 # gc doctor --fix runs this when the check isn't ok. It runs with no terminal,
 # and gc shows its output only when it fails, so actual_doctor.py also writes
-# every command it runs, with the output, to setup-fix.log in
+# every install and config command it runs, with the output, to setup-fix.log in
 # $GC_PACK_STATE_DIR (.gc/runtime/packs/actual in the city).
 PACK_DIR="${GC_PACK_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
 if ! command -v python3 >/dev/null 2>&1; then

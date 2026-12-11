@@ -82,7 +82,7 @@ It follows gc doctor's protocol: exit 0 when every finding is `ok` or `note`, 1 
 2. **The plugin.** `codex plugin marketplace add actual-software/actual-plugin`, `codex plugin add actual@actual-ai`, then `actual plugin update --agent codex`, which writes the plugin's hooks into Codex's `hooks.json`.
 3. **The agents' CLI config,** in the folder `ACTUAL_CONFIG_DIR` names. With no `ACTUAL_CONFIG_DIR` in `city.toml`, this step is skipped and the check says what to add.
 
-It never uses sudo, never waits for input and never edits `city.toml`. gc 1.5.0 runs a fix with no terminal and shows its output only when the fix fails, so each command the fix runs goes, with its output and exit status, to `.gc/runtime/packs/actual/setup-fix.log` in the city. A check and its fix share gc doctor's per-check budget, 60 seconds by default, which a Homebrew install can outlast; `--check-timeout 10m` gives it room. When the fix fails, [`doctor/setup/help.md`](doctor/setup/help.md) has each step to run by hand.
+It never uses sudo, never waits for input and never edits `city.toml`. gc 1.5.0 runs a fix with no terminal and shows its output only when the fix fails, so each install and config command the fix runs goes, with its output and exit status, to `.gc/runtime/packs/actual/setup-fix.log` in the city. A check and its fix share gc doctor's per-check budget, 60 seconds by default, which a Homebrew install can outlast; `--check-timeout 10m` gives it room. When the fix fails, [`doctor/setup/help.md`](doctor/setup/help.md) has each step to run by hand.
 
 ## Limits
 
@@ -99,7 +99,7 @@ From a clone of this repository:
 python3 -m unittest discover -s actual/tests
 ```
 
-They build a temporary home, city and rig, with stand-ins for `actual`, `gc`, `codex`, `npm`, `brew` and `sudo`, so they install nothing and need no network. The fix's tests check each command it runs, and that it never calls sudo.
+They build a temporary home, city and rig, with stand-ins for `actual`, `gc`, `codex`, `npm`, `brew` and `sudo`, so they install nothing and need no network. The fix's tests check each install and config command it runs, and that it never calls sudo.
 
 ## License
 
