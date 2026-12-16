@@ -1,0 +1,143 @@
+name: actual pack
+
+# The actual pack's unit tests on Linux and macOS with the oldest and newest
+# Python it supports, and its fix run for real on a fresh Mac. The repository's
+# main CI runs on runners this repository can't use, so this job covers the pack.
+on:
+  pull_request:
+    paths:
+      - "actual/**"
+      - ".github/workflows/actual-pack.yml"
+  push:
+    branches: [main]
+    paths:
+      - "actual/**"
+      - ".github/workflows/actual-pack.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: actual-pack-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Unit tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.12"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+
+      # actions/setup-python has no Python 3.9 for Apple silicon, so macOS runs
+      # 3.9 on Apple's own /usr/bin/python3, the one a Mac without Homebrew's
+      # Python gives gc doctor.
+      - name: Set up Python
+        id: python
+        if: ${{ !(matrix.os == 'macos-latest' && matrix.python == '3.9') }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Run the tests
+        working-directory: actual
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path || '/usr/bin/python3' }}
+        run: |
+          "$PYTHON" --version
+          "$PYTHON" -m unittest discover -s tests -v
+
+  fix-then-check-macos:
+    name: Fix, then check, on a fresh Mac
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      GC_VERSION: "1.5.2"
+      CLAUDE_CODE_VERSION: "2.1.345"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+
+      - name: Install gc from its release
+        run: |
+          case "$(uname -m)" in arm64) arch=arm64 ;; *) arch=amd64 ;; esac
+          tarball="gascity_${GC_VERSION}_darwin_${arch}.tar.gz"
+          base="https://github.com/gastownhall/gascity/releases/download/v${GC_VERSION}"
+          mkdir -p "$RUNNER_TEMP/gc" && cd "$RUNNER_TEMP/gc"
+          curl -fsSLO "$base/$tarball"
+          curl -fsSLO "$base/gascity_${GC_VERSION}_checksums.txt"
+          grep " ${tarball}\$" "gascity_${GC_VERSION}_checksums.txt" | shasum -a 256 -c -
+          tar -xzf "$tarball" gc
+          echo "$RUNNER_TEMP/gc" >> "$GITHUB_PATH"
+
+      # Claude Code's own installer puts it in ~/.local/bin. The check runs on
+      # whichever python3 comes first on PATH, so Apple's goes first, as on a Mac
+      # where Homebrew installed no Python.
+      - name: Install Claude Code, and put Apple's Python first
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE_CODE_VERSION"
+          mkdir -p "$RUNNER_TEMP/apple-python"
+          ln -s /usr/bin/python3 "$RUNNER_TEMP/apple-python/python3"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/apple-python" >> "$GITHUB_PATH"
+
+      - name: Make a city with the pack and a rig with rules
+        run: |
+          set -eu
+          gc version
+          claude --version
+          python3 --version
+          brew --version
+          if command -v actual; then echo "actual is already installed"; exit 1; fi
+          city="$RUNNER_TEMP/my-city"
+          rig="$RUNNER_TEMP/ascii-art"
+          mkdir -p "$city/.gc" "$rig"
+          printf '[workspace]\nprovider = "claude"\n\n[providers.claude]\nbase = "builtin:claude"\n\n[[rigs]]\nname = "ascii-art"\nprefix = "aa"\n' > "$city/city.toml"
+          printf '[pack]\nname = "my-city"\nschema = 2\n' > "$city/pack.toml"
+          printf '[[rig]]\nname = "ascii-art"\npath = "%s"\n' "$rig" > "$city/.gc/site.toml"
+          cp -R actual/tests/fixtures/ascii-art/. "$rig/"
+          git -C "$rig" init -q -b main
+          git -C "$rig" add -A
+          git -C "$rig" -c user.name=ci -c user.email=ci@example.invalid commit -q -m "rules"
+          cd "$city"
+          gc import add "$GITHUB_WORKSPACE/actual"
+          printf '\n[workspace.env]\nACTUAL_UNATTENDED = "on"\nACTUAL_CONFIG_DIR = "$HOME/.actualai/agents"\n\n[agent_defaults]\nappend_fragments = ["actual-guardrails"]\n' >> city.toml
+          gc config show --validate
+
+      - name: Check before the fix
+        working-directory: ${{ runner.temp }}/my-city
+        run: |
+          if gc doctor --check actual:setup --verbose; then
+            echo "the check read ready before anything was installed"
+            exit 1
+          fi
+
+      - name: Fix
+        working-directory: ${{ runner.temp }}/my-city
+        run: gc doctor --check actual:setup --fix --check-timeout 10m < /dev/null
+
+      - name: Check after the fix
+        working-directory: ${{ runner.temp }}/my-city
+        run: |
+          gc doctor --check actual:setup --verbose | tee "$RUNNER_TEMP/after.txt"
+          grep -q 'actual:setup — ready: CLI, plugin and agent settings in place; checks on for ascii-art' "$RUNNER_TEMP/after.txt"
+          grep -q 'by homebrew' "$RUNNER_TEMP/after.txt"
+
+      - name: Show the fix's log
+        if: ${{ always() }}
+        run: cat "$RUNNER_TEMP/my-city/.gc/runtime/packs/actual/setup-fix.log" || true
