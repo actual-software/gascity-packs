@@ -27,7 +27,7 @@ The [Actual AI plugin](https://github.com/actual-software/actual-plugin) checks 
 ### 1. Check the requirements
 
 - gc 1.5.0 or newer, and Python 3.9 or newer.
-- Claude Code 2.1.76 or newer, or Codex, installed and signed in. The check and its fix cover whichever of the two your agents run, skipping one that isn't installed, since no agent can start in it. gc's agents share your own Claude Code and Codex settings.
+- Claude Code 2.1.76 or newer, or Codex, installed and signed in. The check and its fix cover whichever of the two your agents run, skipping one that isn't installed, since no agent can start in it. gc's agents share your own Claude Code and Codex settings, unless `CLAUDE_CONFIG_DIR` or `CODEX_HOME` under `[workspace.env]` gives them a home of their own, which the check and fix then use.
 - macOS, or Linux with glibc 2.39 or newer (Ubuntu 24.04 and later). On Windows, WSL 2.
 - Homebrew or npm, for the fix to install the CLI.
 
@@ -54,7 +54,7 @@ ACTUAL_CONFIG_DIR = "$HOME/.actualai/agents"
 append_fragments = ["actual-guardrails"]
 ```
 
-`ACTUAL_UNATTENDED` sends an agent back to fix a change a check blocks, where the check would otherwise wait for a person who isn't there. `ACTUAL_CONFIG_DIR` gives the agents a CLI config folder of their own, which the fix sets up, so your own `actual login` never reaches their sessions. `append_fragments` adds the guardrails fragment to your agents' prompts.
+`ACTUAL_UNATTENDED` sends an agent back to fix a change a check blocks, where the check would otherwise wait for a person who isn't there. It takes `on` in lowercase, the only spelling the plugin reads. `ACTUAL_CONFIG_DIR` gives the agents a CLI config folder of their own, which the fix sets up, so your own `actual login` never reaches their sessions. `append_fragments` adds the guardrails fragment to your agents' prompts.
 
 ### 4. Install and check
 

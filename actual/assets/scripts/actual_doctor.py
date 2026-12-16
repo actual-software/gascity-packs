@@ -19,6 +19,13 @@ followed to its built-in family):
   fragment, and a CLI config folder of the agents' own, with its settings;
 * each rig's .actual/rules: parsed, committed and on origin/main.
 
+It looks where the agents do, and so does the fix: on the PATH gc's supervisor
+gives them (~/.local/bin and ~/bin, then your own PATH, then the installers' and
+the platform's folders gc adds), and in the Claude Code and Codex homes that
+CLAUDE_CONFIG_DIR and CODEX_HOME under [workspace.env] in city.toml name, else
+your own. A tool only the agents' PATH finds is a note, since your own shell
+can't run it yet.
+
 When Claude Code or Codex isn't on PATH, no agent can start in it, so the check
 and the fix skip it with a note; the check fails only when none of the ones the
 city's agents run is on PATH.
@@ -30,7 +37,8 @@ its update check off, so a doctor run never upgrades anything.
 
 The fix installs only what the check finds missing, never with sudo and never
 waiting on a terminal: the CLI (Homebrew where it's installed, otherwise npm
-into ~/.local), then the plugin through each agent's own plugin commands (and
+into ~/.local), then the plugin through each agent's own plugin commands,
+adding only the marketplace and plugin the agent doesn't list yet (and
 `actual plugin update` for Codex's hooks), then the agents' CLI config. It never
 edits city.toml. Each install and config command it runs goes to a log in the
 city, with its output.
@@ -42,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import glob
 import json
 import os
 import re
@@ -76,6 +85,19 @@ CHECK_TIMEOUT = 30
 INSTALL_TIMEOUT = 540
 LOG_NAME = "setup-fix.log"
 FIX_COMMAND = "gc doctor --check actual:setup --fix --check-timeout 10m"
+# The agents' homes when city.toml moves them, by the variable naming each.
+CLAUDE_HOME, CODEX_HOME = "CLAUDE_CONFIG_DIR", "CODEX_HOME"
+# The folders gc's supervisor adds around your PATH for its agents, as gascity's searchpath.Expand lists them: these
+# two in your home ahead of it, then the installers' folders that exist, then the platform's.
+GC_HOME_FIRST = (".local/bin", "bin")
+GC_USER_DIRS = ("go/bin", ".cargo/bin", ".bun/bin", ".deno/bin", ".volta/bin", ".nvm/current/bin", ".asdf/shims",
+                ".nodenv/shims", ".local/share/mise/shims", ".local/share/rtx/shims", ".nodebrew/current/bin",
+                ".local/share/pnpm", ".local/share/pnpm/bin", ".npm-global/bin", ".yarn/bin",
+                ".config/yarn/global/node_modules/.bin", ".nix-profile/bin", ".local/state/nix/profiles/profile/bin")
+GC_USER_GLOBS = (".nvm/versions/node/*/bin", ".fnm/node-versions/*/installation/bin",
+                 ".local/share/fnm/node-versions/*/installation/bin", ".nodebrew/node/*/bin")
+GC_SYSTEM_DIRS = {"darwin": ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/opt/local/bin", "/opt/local/sbin"),
+                  "linux": ("/snap/bin", "/home/linuxbrew/.linuxbrew/bin", "/home/linuxbrew/.linuxbrew/sbin")}
 
 OK, NOTE, WARN, FAIL = "ok", "note", "warn", "FAIL"
 EXIT = {OK: 0, NOTE: 0, WARN: 1, FAIL: 2}
@@ -138,6 +160,26 @@ def local_prefix() -> Path:
     return Path.home() / ".local"
 
 
+def agent_path(base: str) -> str:
+    """The PATH gc's supervisor gives the city's agents, built from yours (base) as gascity's searchpath.ExpandPath
+    builds it."""
+    home = str(Path.home())
+    dirs = [os.path.join(home, d) for d in GC_HOME_FIRST] + base.split(os.pathsep)
+    dirs += [d for d in (os.path.join(home, d) for d in GC_USER_DIRS) if os.path.isdir(d)]
+    for pattern in GC_USER_GLOBS:  # newest version first, as gc sorts them
+        dirs += [d for d in sorted(glob.glob(os.path.join(home, pattern)), reverse=True) if os.path.isdir(d)]
+    dirs += GC_SYSTEM_DIRS.get(sys.platform, ())
+    kept: List[str] = []
+    for d in (d.strip() for d in dirs):
+        if d and d not in kept:
+            kept.append(d)
+    return os.pathsep.join(kept)
+
+
+def joined(names: List[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
 def expand(value: str) -> str:
     """Expand $VAR and ${VAR} the way gc does for [workspace.env]: an unset variable reads as empty."""
     return re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: os.environ.get(m.group(1) or m.group(2), ""), value)
@@ -176,15 +218,10 @@ def config_values(text: str) -> Dict[str, str]:
 
 
 class Cli:
-    """The Actual CLI as PATH finds it, or as the fix's npm route left it in ~/.local/bin."""
+    """The Actual CLI as the agents' PATH finds it."""
 
     def __init__(self, path_env: Optional[str] = None) -> None:
         self.path: Optional[str] = shutil.which("actual", path=path_env)
-        self.on_path = self.path is not None
-        if self.path is None:
-            candidate = local_prefix() / "bin" / "actual"
-            if candidate.is_file() and os.access(str(candidate), os.X_OK):
-                self.path = str(candidate)
         self.version: Optional[Version] = None
         self.error = ""
         self.channel = ""
@@ -237,16 +274,18 @@ def copy_min_cli(root: Optional[Path]) -> Optional[Version]:
 
 
 class ClaudePlugin:
-    """The plugin as `claude plugin list` reports it: installed for your user, turned on, its copy on disk."""
+    """The plugin as `claude plugin list` reports it in the agents' environment (env): installed for your user,
+    turned on, its copy on disk. `moved` is the agents' CLAUDE_CONFIG_DIR when city.toml gives them one."""
 
-    def __init__(self, path_env: Optional[str] = None) -> None:
-        self.claude = shutil.which("claude", path=path_env)
+    def __init__(self, env: Optional[Dict[str, str]] = None, moved: Optional[str] = None) -> None:
+        self.claude = shutil.which("claude", path=env.get("PATH") if env else None)
+        self.at = f" at {moved}" if moved else ""
+        self.prefix = f"{CLAUDE_HOME}={shlex.quote(moved)} " if moved else ""
         self.entry: Optional[dict] = None
         self.other_scopes: List[str] = []
         self.error = ""
         if self.claude is None:
             return
-        env = dict(os.environ, PATH=path_env) if path_env else None
         code, out, err = run([self.claude, "plugin", "list", "--json"], env=env)
         try:
             listed = json.loads(out) if code == 0 else None
@@ -278,8 +317,9 @@ class ClaudePlugin:
         return copy_min_cli(self.root)
 
 
-def codex_home() -> Path:
-    given = os.environ.get("CODEX_HOME")
+def codex_home(env: Optional[Dict[str, str]] = None) -> Path:
+    """Codex's home in env (default: yours)."""
+    given = (os.environ if env is None else env).get(CODEX_HOME)
     return Path(given).expanduser() if given else Path.home() / ".codex"
 
 
@@ -287,10 +327,10 @@ CHANGE_CHECK = re.compile(r'(?:"([^"]*codex-plugin/current)"|(\S*codex-plugin/cu
 
 
 class Hooks:
-    """The plugin's change check in Codex's hooks.json, and the plugin copy it runs."""
+    """The plugin's change check in hooks.json in a Codex home (default: yours), and the plugin copy it runs."""
 
-    def __init__(self) -> None:
-        self.file = codex_home() / "hooks.json"
+    def __init__(self, home: Optional[Path] = None) -> None:
+        self.file = (home or codex_home()) / "hooks.json"
         self.key: Optional[str] = None
         self.current: Optional[Path] = None
         self.readable = True
@@ -397,6 +437,12 @@ class City:
         env = ((self.config or {}).get("Workspace") or {}).get("Env") or {}
         return {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else {}
 
+    def homes(self) -> Dict[str, str]:
+        """The Claude Code and Codex homes [workspace.env] gives the agents, expanded, for those it sets."""
+        env = self.env()
+        homes = {key: expand(env.get(key, "").strip()) for key in (CLAUDE_HOME, CODEX_HOME)}
+        return {key: value for key, value in homes.items() if value}
+
     def fragments(self) -> List[str]:
         config = self.config or {}
         names: List[str] = []
@@ -452,6 +498,15 @@ class City:
         return value, ""
 
 
+def agents_env(city: City) -> Dict[str, str]:
+    """Your environment as gc hands it to the city's agents, in the parts the plugin's setup reads: gc's PATH, and the
+    Claude Code and Codex homes city.toml gives them."""
+    env = dict(os.environ)
+    env["PATH"] = agent_path(env.get("PATH", ""))
+    env.update(city.homes())
+    return env
+
+
 def floor_for(copies: List[Union[ClaudePlugin, Hooks]]) -> Tuple[Version, str]:
     """The CLI version the installed plugin copies need (the highest), and where that number came from."""
     floors = [(copy.min_cli(), copy.plugin_version()) for copy in copies]
@@ -473,10 +528,6 @@ def check_cli(cli: Cli, copies: List[Union[ClaudePlugin, Hooks]]) -> List[Findin
         return [Finding(FAIL, "the Actual CLI isn't installed", fixable=True)]
     if cli.version is None:
         return [Finding(FAIL, f"{cli.path} --version gave no version ({cli.error})")]
-    if not cli.on_path:
-        return [Finding(FAIL, f"actual {shown(cli.version)} is in {Path(cli.path).parent}, which isn't on PATH, so "
-                              "the plugin's hooks can't find it: add it to PATH in your shell profile, open a new "
-                              "terminal, and restart the city so its sessions get the new PATH")]
     if cli.version < floor:
         fixable = cli.channel == "homebrew" or cli.in_local_prefix()
         return [Finding(FAIL, f"actual {shown(cli.version)} is older than {shown(floor)} ({why})", fixable=fixable)]
@@ -487,27 +538,29 @@ def check_cli(cli: Cli, copies: List[Union[ClaudePlugin, Hooks]]) -> List[Findin
 def check_claude(plugin: ClaudePlugin) -> List[Finding]:
     if plugin.claude is None:
         return [Finding(FAIL, "Claude Code isn't on PATH, and the plugin runs inside Claude Code: install it first")]
+    at = plugin.at
     if plugin.error:
-        return [Finding(FAIL, f"couldn't read Claude Code's plugins: claude plugin list --json failed "
+        return [Finding(FAIL, f"couldn't read Claude Code's plugins{at}: claude plugin list --json failed "
                               f"({plugin.error})")]
     if plugin.entry is None:
         if plugin.other_scopes:
             scopes = ", ".join(plugin.other_scopes)
-            why = f"is installed in Claude Code only at {scopes} scope, which reaches one project"
+            why = f"is installed in Claude Code{at} only at {scopes} scope, which reaches one project"
         else:
-            why = "isn't installed in Claude Code"
+            why = f"isn't installed in Claude Code{at}"
         return [Finding(FAIL, f"the Actual plugin {why}, so Claude Code agents' changes aren't checked", fixable=True)]
     if not plugin.entry.get("enabled"):
-        return [Finding(FAIL, "the Actual plugin is turned off in Claude Code, so it checks nothing", fixable=True)]
+        return [Finding(FAIL, f"the Actual plugin is turned off in Claude Code{at}, so it checks nothing",
+                        fixable=True)]
     if not plugin.root or not plugin.root.is_dir():
-        return [Finding(FAIL, f"Claude Code lists the plugin at {plugin.root}, which doesn't exist: "
-                              f"claude plugin uninstall {PLUGIN}, then run the fix")]
-    return [Finding(OK, f"plugin {plugin.plugin_version() or '(version unknown)'} in Claude Code, installed for "
+        return [Finding(FAIL, f"Claude Code{at} lists the plugin at {plugin.root}, which doesn't exist: "
+                              f"{plugin.prefix}claude plugin uninstall {PLUGIN}, then run the fix")]
+    return [Finding(OK, f"plugin {plugin.plugin_version() or '(version unknown)'} in Claude Code{at}, installed for "
                         "your user and turned on")]
 
 
-def check_codex(hooks: Hooks) -> List[Finding]:
-    if shutil.which("codex") is None:
+def check_codex(hooks: Hooks, path_env: Optional[str] = None) -> List[Finding]:
+    if shutil.which("codex", path=path_env) is None:
         return [Finding(FAIL, "Codex isn't on PATH, and the plugin runs inside Codex: install Codex first")]
     if not hooks.readable:
         return [Finding(FAIL, f"{hooks.file} isn't valid JSON, so Codex runs none of its hooks: fix or move it")]
@@ -517,8 +570,10 @@ def check_codex(hooks: Hooks) -> List[Finding]:
         return [Finding(FAIL, f"the hooks run {hooks.current}, which doesn't exist", fixable=True)]
     found = [Finding(OK, f"plugin {hooks.plugin_version() or '(version unknown)'} in Codex, its hooks in "
                          f"{hooks.file}")]
+    if hooks.file.parent.resolve() != codex_home().resolve():
+        return found  # the agents' own home: gc trusts the hooks in its sessions, and yours don't read them
     try:
-        config_text = (codex_home() / "config.toml").read_text(encoding="utf-8")
+        config_text = (hooks.file.parent / "config.toml").read_text(encoding="utf-8")
     except OSError:
         config_text = ""
     resolved = f"{hooks.file.resolve()}{hooks.key[len(str(hooks.file)):]}"
@@ -545,8 +600,13 @@ def check_agents(city: City, cli: Optional[Cli]) -> List[Finding]:
     """The city's agent settings. Without a working CLI, only the parts in city.toml."""
     env = city.env()
     found: List[Finding] = []
-    if env.get("ACTUAL_UNATTENDED", "").strip().lower() == "on":
+    unattended = env.get("ACTUAL_UNATTENDED", "")
+    if expand(unattended) == "on":  # the plugin takes exactly on; anything else falls back to its own setting, off
         found.append(Finding(OK, "agents run unattended, so a conflict sends the agent back to fix it"))
+    elif unattended:
+        found.append(Finding(WARN, f"ACTUAL_UNATTENDED = \"{unattended}\" under [workspace.env] isn't \"on\", the one "
+                                   "value the plugin reads as on, so a conflict ends an agent's turn to ask a person "
+                                   "who isn't there: set it to \"on\""))
     else:
         found.append(Finding(WARN, "ACTUAL_UNATTENDED isn't on for the city's sessions, so a conflict ends an agent's "
                                    "turn to ask a person who isn't there: add ACTUAL_UNATTENDED = \"on\" under "
@@ -658,6 +718,18 @@ def plugin_hosts(city: City, path_env: Optional[str] = None) -> Tuple[List[str],
     return [h for h in runs if h not in absent], absent, others
 
 
+def shell_notes(found: Dict[str, Optional[str]]) -> List[Finding]:
+    """A note for each folder holding a tool (name: path) that the agents' PATH finds and your own shell's doesn't."""
+    folders: Dict[str, List[str]] = {}
+    for name, path in found.items():
+        if path and shutil.which(name) is None:
+            folders.setdefault(str(Path(path).parent), []).append(name)
+    return [Finding(NOTE, f"{joined(names)} {'is' if len(names) == 1 else 'are'} in {folder}, which is on the PATH gc "
+                          f"gives agents but not on your shell's: to run {'it' if len(names) == 1 else 'them'} "
+                          "yourself, open a new login shell or add the folder to PATH in your shell profile")
+            for folder, names in folders.items()]
+
+
 def few(names: List[str]) -> str:
     return ", ".join(names[:3]) + (", …" if len(names) > 3 else "")
 
@@ -688,15 +760,17 @@ def check_hosts(city: City, hosts: List[str], absent: Dict[str, List[str]], othe
 
 def survey(city_given: Optional[str]) -> List[Finding]:
     city = City(city_given)
-    hosts, absent, others = plugin_hosts(city)
-    claude = ClaudePlugin() if CLAUDE in hosts else None
-    codex = Hooks() if CODEX in hosts else None
-    cli = Cli()
+    env = agents_env(city)
+    hosts, absent, others = plugin_hosts(city, env["PATH"])
+    claude = ClaudePlugin(env, city.homes().get(CLAUDE_HOME)) if CLAUDE in hosts else None
+    codex = Hooks(codex_home(env)) if CODEX in hosts else None
+    cli = Cli(env["PATH"])
     findings = check_cli(cli, [copy for copy in (claude, codex) if copy is not None])
+    findings += shell_notes({"actual": cli.path, **{h: shutil.which(h, path=env["PATH"]) for h in hosts}})
     if claude is not None:
         findings += check_claude(claude)
     if codex is not None:
-        findings += check_codex(codex)
+        findings += check_codex(codex, env["PATH"])
     findings += check_hosts(city, hosts, absent, others)
     works = cli.version is not None
     if works:
@@ -776,14 +850,12 @@ class FixLog:
         return code == 0
 
 
-def install_env() -> Dict[str, str]:
-    """The fix's environment: no prompts from Homebrew, npm or the CLI's update notice."""
-    env = dict(os.environ)
+def install_env(city: City) -> Dict[str, str]:
+    """The fix's environment: the agents' (their PATH, which holds ~/.local/bin, and their homes), with no prompts
+    from Homebrew, npm or the CLI's update notice."""
+    env = agents_env(city)
     env.update({"HOMEBREW_NO_ENV_HINTS": "1", "NONINTERACTIVE": "1", "npm_config_update_notifier": "false",
                 "npm_config_fund": "false", "npm_config_audit": "false"})
-    local_bin = str(local_prefix() / "bin")
-    if local_bin not in env.get("PATH", "").split(os.pathsep):
-        env["PATH"] = local_bin + os.pathsep + env.get("PATH", "")
     return env
 
 
@@ -837,45 +909,66 @@ def claude_marketplaces(claude: str, env: Dict[str, str]) -> Tuple[Optional[List
     return [str(m.get("name")) for m in listed if isinstance(m, dict) and m.get("name")], ""
 
 
-def fix_claude(log: FixLog, env: Dict[str, str]) -> bool:
-    plugin = ClaudePlugin(env["PATH"])
+def fix_claude(log: FixLog, env: Dict[str, str], moved: Optional[str] = None) -> bool:
+    plugin = ClaudePlugin(env, moved)
+    at = plugin.at
     if plugin.ready():
-        log.write(f"plugin: {plugin.plugin_version() or 'it is'} in Claude Code already")
+        log.write(f"plugin: {plugin.plugin_version() or 'it is'} in Claude Code{at} already")
         return True
     if plugin.claude is None:
         log.write("plugin: Claude Code isn't on PATH; install Claude Code, then run the fix again")
         return False
     if plugin.error:
-        log.write(f"plugin: couldn't read Claude Code's plugins ({plugin.error})")
+        log.write(f"plugin: couldn't read Claude Code's plugins{at} ({plugin.error})")
         return False
     if plugin.entry is None:
         # Re-adding a marketplace Claude Code already has rewrites its entry in the user's settings and
         # drops autoUpdate, so the add runs only when the marketplace is missing.
         known, why = claude_marketplaces(plugin.claude, env)
         if known is None:
-            log.write(f"plugin: couldn't read Claude Code's marketplaces ({why}), so the fix leaves them alone")
+            log.write(f"plugin: couldn't read Claude Code's marketplaces{at} ({why}), so the fix leaves them alone")
             return False
         steps = [] if MARKETPLACE in known else [[plugin.claude, "plugin", "marketplace", "add", MARKETPLACE_SOURCE]]
         steps.append([plugin.claude, "plugin", "install", PLUGIN, "--scope", "user"])
     elif not plugin.entry.get("enabled"):
         steps = [[plugin.claude, "plugin", "enable", PLUGIN, "--scope", "user"]]
     else:
-        log.write(f"plugin: Claude Code lists it at {plugin.root}, which doesn't exist, so it's left alone: "
-                  f"claude plugin uninstall {PLUGIN}, then run the fix again")
+        log.write(f"plugin: Claude Code{at} lists it at {plugin.root}, which doesn't exist, so it's left alone: "
+                  f"{plugin.prefix}claude plugin uninstall {PLUGIN}, then run the fix again")
         return False
     for cmd in steps:
-        if not log.command(cmd, env):
+        if not log.command(cmd, env, env_note=plugin.prefix):
             return False
-    plugin = ClaudePlugin(env["PATH"])
+    plugin = ClaudePlugin(env, moved)
     if not plugin.ready():
-        log.write("plugin: Claude Code still doesn't list it installed for your user and turned on")
+        log.write(f"plugin: Claude Code{at} still doesn't list it installed for your user and turned on")
         return False
-    log.write(f"plugin: {plugin.plugin_version() or 'installed'} in Claude Code, for your user")
+    log.write(f"plugin: {plugin.plugin_version() or 'installed'} in Claude Code{at}, for your user")
     return True
 
 
-def fix_codex(log: FixLog, env: Dict[str, str], cli: Cli) -> bool:
-    hooks = Hooks()
+def codex_added(codex: str, env: Dict[str, str]) -> Tuple[Optional[List[str]], List[str], str]:
+    """The marketplaces Codex has added and the plugins it has installed, or None and why when either list can't be
+    read."""
+    lists: List[List[str]] = []
+    for args, key, field in ((["plugin", "marketplace", "list", "--json"], "marketplaces", "name"),
+                             (["plugin", "list", "--json"], "installed", "pluginId")):
+        code, out, err = run([codex, *args], env=env)
+        try:
+            payload = json.loads(out[out.find("{"):]) if code == 0 and "{" in out else None
+        except ValueError:
+            payload = None
+        items = payload.get(key) if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            outcome = f"failed: {last_line(err, code)}" if code else "printed no list"
+            return None, [], f"codex {' '.join(args)} {outcome}"
+        lists.append([str(item.get(field)) for item in items if isinstance(item, dict) and item.get(field)])
+    return lists[0], lists[1], ""
+
+
+def fix_codex(log: FixLog, env: Dict[str, str], cli: Cli, moved: Optional[str] = None) -> bool:
+    home = codex_home(env)
+    hooks = Hooks(home)
     if hooks.key is not None and hooks.current is not None and hooks.current.is_dir():
         log.write(f"plugin: {hooks.plugin_version() or 'its hooks are'} in Codex already")
         return True
@@ -886,13 +979,27 @@ def fix_codex(log: FixLog, env: Dict[str, str], cli: Cli) -> bool:
     if codex is None:
         log.write("plugin: Codex isn't on PATH; install Codex, then run the fix again")
         return False
-    steps = [[codex, "plugin", "marketplace", "add", MARKETPLACE_SOURCE],
-             [codex, "plugin", "add", PLUGIN],
-             [cli.path or "actual", "plugin", "update", "--agent", "codex"]]
-    for cmd in steps:
-        if not log.command(cmd, env):
+    if moved:  # Codex refuses to start on a CODEX_HOME that doesn't exist
+        try:
+            home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as err:
+            log.write(f"plugin: couldn't create {home} ({err.strerror})")
             return False
-    hooks = Hooks()
+    # Codex refuses to add a marketplace again from another source, such as one pinned with --ref, so the fix adds
+    # only what Codex doesn't list.
+    marketplaces, plugins, why = codex_added(codex, env)
+    if marketplaces is None:
+        log.write(f"plugin: couldn't read what Codex has added ({why}), so the fix leaves it alone")
+        return False
+    steps = [] if MARKETPLACE in marketplaces else [[codex, "plugin", "marketplace", "add", MARKETPLACE_SOURCE]]
+    if PLUGIN not in plugins:
+        steps.append([codex, "plugin", "add", PLUGIN])
+    steps.append([cli.path or "actual", "plugin", "update", "--agent", "codex"])
+    note = f"{CODEX_HOME}={shlex.quote(moved)} " if moved else ""
+    for cmd in steps:
+        if not log.command(cmd, env, env_note=note):
+            return False
+    hooks = Hooks(home)
     if hooks.key is None:
         log.write(f"plugin: {hooks.file} still has no Actual change check")
         return False
@@ -936,7 +1043,8 @@ def fix_agents(log: FixLog, env: Dict[str, str], cli: Cli, city: City) -> bool:
 def fix(city_given: Optional[str]) -> int:
     city = City(city_given)
     log = FixLog(city)
-    env = install_env()
+    env = install_env(city)
+    homes = city.homes()
     hosts, absent, _ = plugin_hosts(city, env["PATH"])
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     names = " and ".join(HOSTS[h] for h in hosts or absent) or "no agent"
@@ -949,7 +1057,8 @@ def fix(city_given: Optional[str]) -> int:
     if hosts:
         for host, agents in absent.items():
             log.write(f"plugin: {skipped(host, agents, 'fix')}")
-    cli = fix_cli(log, env, [ClaudePlugin(env["PATH"]) if h == CLAUDE else Hooks() for h in hosts])
+    cli = fix_cli(log, env, [ClaudePlugin(env, homes.get(CLAUDE_HOME)) if h == CLAUDE else Hooks(codex_home(env))
+                             for h in hosts])
     ok = cli is not None
     if ok and not hosts:
         if len(absent) == 1:
@@ -959,7 +1068,8 @@ def fix(city_given: Optional[str]) -> int:
             log.write("plugin: neither Claude Code nor Codex is on PATH; install one of them, then run the fix again")
         ok = False
     for host in hosts:
-        ok = ok and (fix_claude(log, env) if host == CLAUDE else fix_codex(log, env, cli))
+        ok = ok and (fix_claude(log, env, homes.get(CLAUDE_HOME)) if host == CLAUDE
+                     else fix_codex(log, env, cli, homes.get(CODEX_HOME)))
     ok = ok and fix_agents(log, env, cli, city)
     if not ok:
         log.write("the fix stopped there; doctor/setup/help.md in the pack has each step to run by hand")

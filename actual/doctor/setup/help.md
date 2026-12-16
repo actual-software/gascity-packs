@@ -17,7 +17,7 @@ npm install --global --prefix "$HOME/.local" @actualai/actual
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Add that `export` line to your shell profile as well, then restart the city so its sessions get the new PATH. `actual --version` should print 0.20.0 or newer. [Install the CLI](https://docs.actual.ai/install-cli) covers signed release downloads, and a source build for Linux with a glibc older than 2.39.
+gc puts `~/.local/bin` first on the PATH it gives agents, so they find the CLI there. Add the `export` line to your shell profile too, so your own shell does. `actual --version` should print 0.20.0 or newer. [Install the CLI](https://docs.actual.ai/install-cli) covers signed release downloads, and a source build for Linux with a glibc older than 2.39.
 
 ## The plugin in Claude Code
 
@@ -40,7 +40,11 @@ codex plugin add actual@actual-ai
 actual plugin update --agent codex
 ```
 
-The last command writes the plugin's hooks into `~/.codex/hooks.json`. For your own sessions, start `codex` in a rig and choose **Trust all and continue**; gc accepts that review itself in the sessions it starts.
+Skip the first line when `codex plugin marketplace list` already shows `actual-ai`, and the second when `codex plugin list` shows `actual@actual-ai`: Codex refuses to add a marketplace again from another source, such as one added with `--ref`. The last command writes the plugin's hooks into `hooks.json` in Codex's home, `~/.codex` unless `CODEX_HOME` moves it. For your own sessions, start `codex` in a rig and choose **Trust all and continue**; gc accepts that review itself in the sessions it starts.
+
+## Agents' homes moved in city.toml
+
+When `city.toml` gives the agents a Claude Code or Codex home of their own with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` under `[workspace.env]`, the plugin belongs in that home. Run each command above with the same value in front, as in `CODEX_HOME="$HOME/.codex-agents" codex plugin add actual@actual-ai`. Create a Codex home first with `mkdir -p`, since Codex won't start on one that doesn't exist.
 
 ## The agents' CLI config
 
@@ -65,7 +69,7 @@ ACTUAL_CONFIG_DIR = "$HOME/.actualai/agents"
 append_fragments = ["actual-guardrails"]
 ```
 
-Then `gc reload`.
+`ACTUAL_UNATTENDED` takes `on` in lowercase: the plugin reads no other spelling as on. Then `gc reload`.
 
 ## Checking the result
 
