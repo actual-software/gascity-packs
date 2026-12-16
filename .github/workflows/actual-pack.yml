@@ -34,8 +34,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ["3.9", "3.12"]
+        # Ubuntu 24.04 is the oldest Linux the pack supports, and actions/setup-python
+        # has no Python 3.9 for the newer Ubuntu that ubuntu-latest now names.
+        include:
+          - { os: ubuntu-24.04, python: "3.9" }
+          - { os: ubuntu-latest, python: "3.12" }
+          - { os: macos-latest, python: "3.9" }
+          - { os: macos-latest, python: "3.12" }
     steps:
       - name: Check out repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
