@@ -708,6 +708,13 @@ class ClaudeCheckTests(Box):
         self.assertIn("none of the city's agents runs Claude Code or Codex", out)
         self.assertEqual(self.calls("claude") + self.calls("codex"), [])
 
+    def test_a_city_running_neither_leaves_nothing_to_the_fix(self):
+        self.city_runs("gemini")
+        self.remove_cli()
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out.splitlines()[0], "not ready: the CLI and the city's agents need you (--verbose says how)")
+
     def test_agents_on_other_providers_are_a_note(self):
         self.city_runs("claude", "gemini")
         code, out = self.check()

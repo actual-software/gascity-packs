@@ -718,6 +718,9 @@ def survey(city_given: Optional[str]) -> List[Finding]:
             findings += check_rigs(city, cli)
         else:
             findings.append(Finding(NOTE, "the rigs weren't checked, since the CLI can't run"))
+    if not hosts and not absent:  # the fix stops at once, with no agent to set up
+        for f in findings:
+            f.fixable = False
     return findings
 
 
