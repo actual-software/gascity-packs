@@ -456,18 +456,52 @@ class CheckTests(Box):
         self.assertEqual(code, 2, out)
         self.assertIn("Codex isn't on PATH", out)
 
-    def test_your_own_sign_in_warns(self):
+    def test_your_own_sign_in_is_left_alone(self):
         self.state["signed_in"] = [str(self.own)]
         code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.splitlines()[0], "ready: CLI, plugin and agent settings in place; checks on for ascii-art")
+        whoami = [c["config_dir"] for c in self.calls("actual") if c["argv"] == ["whoami"]]
+        self.assertEqual(whoami, [str(self.agents)])  # only the agents' sign-in is read
+
+    def test_several_pieces_name_what_the_fix_sets_up_and_what_needs_you(self):
+        self.remove_cli()
+        (self.home / ".codex" / "hooks.json").unlink()
+        self.state["gc_config"]["Workspace"]["Env"] = {}
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out.splitlines()[0], "not ready: the fix sets up the CLI and the plugin in Codex (gc doctor "
+                                              "--check actual:setup --fix --check-timeout 10m); ACTUAL_UNATTENDED and "
+                                              "ACTUAL_CONFIG_DIR in city.toml need you (--verbose says how)")
+
+    def test_pieces_only_the_fix_sets_up_name_its_command(self):
+        self.remove_cli()
+        (self.home / ".codex" / "hooks.json").unlink()
+        code, out = self.check()
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out.splitlines()[0], "not ready: the fix sets up the CLI and the plugin in Codex (gc doctor "
+                                              "--check actual:setup --fix --check-timeout 10m)")
+
+    def test_each_piece_is_named_once_beside_its_place(self):
+        self.state["rule_errors"] = 1
+        self.git("rm", "-q", "-r", "--cached", ".actual/rules")
+        self.git("commit", "-q", "-m", "untrack")
+        code, out = self.check()
         self.assertEqual(code, 1, out)
-        self.assertIn("your own CLI is signed in to Actual AI", out)
-        self.assertIn("actual logout", out)
+        self.assertEqual(out.splitlines()[0], "not ready: .actual/rules in ascii-art needs you (--verbose says how)")
+        del self.state["gc_config"]["Workspace"]["Env"]["ACTUAL_UNATTENDED"]
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out.splitlines()[0], "not ready: ACTUAL_UNATTENDED in city.toml and .actual/rules in "
+                                              "ascii-art need you (--verbose says how)")
 
     def test_city_settings_warn_when_missing(self):
         self.state["gc_config"]["Workspace"]["Env"] = {}
         self.state["gc_config"]["AgentDefaults"] = {"AppendFragments": ["pii-guard"]}
         code, out = self.check()
         self.assertEqual(code, 1, out)
+        self.assertEqual(out.splitlines()[0], "not ready: ACTUAL_UNATTENDED, the actual-guardrails fragment and "
+                                              "ACTUAL_CONFIG_DIR in city.toml need you (--verbose says how)")
         self.assertIn('add ACTUAL_UNATTENDED = "on" under [workspace.env]', out)
         self.assertIn('add "actual-guardrails" to append_fragments', out)
         self.assertIn('add ACTUAL_CONFIG_DIR = "$HOME/.actualai/agents" under [workspace.env]', out)
@@ -547,7 +581,8 @@ class CheckTests(Box):
         self.state["rule_errors"] = 1
         code, out = self.check()
         self.assertEqual(code, 1, out)
-        self.assertIn("don't parse and aren't enforced", out)
+        self.assertTrue(out.startswith("not ready: ascii-art: 1 file(s) in .actual/rules don't parse and aren't "
+                                       "enforced"), out)
 
     def test_json_output(self):
         code, out = self.check("--json")

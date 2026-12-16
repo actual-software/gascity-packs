@@ -14,7 +14,6 @@ followed to its built-in family):
 * the Actual CLI on PATH, at or above the version the installed plugin needs;
 * in Claude Code, the plugin installed for your user and turned on;
 * in Codex, the plugin's hooks in Codex's hooks.json, and the copy they run;
-* your own CLI's Actual AI sign-in;
 * the city's agent settings: ACTUAL_UNATTENDED, the actual-guardrails
   fragment, and a CLI config folder of the agents' own, with its settings;
 * each rig's .actual/rules: parsed, committed and on origin/main.
@@ -25,8 +24,9 @@ city's agents run is on PATH.
 
 It speaks gc doctor's protocol: exit 0 when everything is in place, 1 when a
 piece is missing or unconfirmed, 2 when no check can run. The first line is the
-summary and each later line one finding. It only reads, and it runs the CLI with
-its update check off, so a doctor run never upgrades anything.
+summary, which names what the fix sets up and what needs you when pieces are
+missing, and each later line one finding. It only reads, and it runs the CLI
+with its update check off, so a doctor run never upgrades anything.
 
 The fix installs only what the check finds missing, never with sudo and never
 waiting on a terminal: the CLI (Homebrew where it's installed, otherwise npm
@@ -82,10 +82,15 @@ EXIT = {OK: 0, NOTE: 0, WARN: 1, FAIL: 2}
 
 
 class Finding:
-    def __init__(self, level: str, message: str, fixable: bool = False) -> None:
+    """One line of the check. A problem also names its piece, and the place that holds it when the summary should
+    name that place once for several pieces (city.toml, a rig)."""
+
+    def __init__(self, level: str, message: str, fixable: bool = False, piece: str = "", place: str = "") -> None:
         self.level = level
         self.message = message
         self.fixable = fixable
+        self.piece = piece
+        self.place = place
 
     def line(self) -> str:
         return f"{self.level:<5} {self.message}"
@@ -470,51 +475,61 @@ def floor_for(copies: List[Union[ClaudePlugin, Hooks]]) -> Tuple[Version, str]:
 def check_cli(cli: Cli, copies: List[Union[ClaudePlugin, Hooks]]) -> List[Finding]:
     floor, why = floor_for(copies)
     if cli.path is None:
-        return [Finding(FAIL, "the Actual CLI isn't installed", fixable=True)]
+        return [Finding(FAIL, "the Actual CLI isn't installed", fixable=True, piece="the CLI")]
     if cli.version is None:
-        return [Finding(FAIL, f"{cli.path} --version gave no version ({cli.error})")]
+        return [Finding(FAIL, f"{cli.path} --version gave no version ({cli.error})", piece="the CLI")]
     if not cli.on_path:
         return [Finding(FAIL, f"actual {shown(cli.version)} is in {Path(cli.path).parent}, which isn't on PATH, so "
                               "the plugin's hooks can't find it: add it to PATH in your shell profile, open a new "
-                              "terminal, and restart the city so its sessions get the new PATH")]
+                              "terminal, and restart the city so its sessions get the new PATH",
+                        piece="the CLI's folder on PATH")]
     if cli.version < floor:
         fixable = cli.channel == "homebrew" or cli.in_local_prefix()
-        return [Finding(FAIL, f"actual {shown(cli.version)} is older than {shown(floor)} ({why})", fixable=fixable)]
+        return [Finding(FAIL, f"actual {shown(cli.version)} is older than {shown(floor)} ({why})", fixable=fixable,
+                        piece="the CLI")]
     installed = f" by {cli.channel}" if cli.channel else ""
     return [Finding(OK, f"actual {shown(cli.version)} at {cli.path}{installed}; {why}")]
 
 
 def check_claude(plugin: ClaudePlugin) -> List[Finding]:
+    piece = "the plugin in Claude Code"
     if plugin.claude is None:
-        return [Finding(FAIL, "Claude Code isn't on PATH, and the plugin runs inside Claude Code: install it first")]
+        return [Finding(FAIL, "Claude Code isn't on PATH, and the plugin runs inside Claude Code: install it first",
+                        piece="Claude Code")]
     if plugin.error:
         return [Finding(FAIL, f"couldn't read Claude Code's plugins: claude plugin list --json failed "
-                              f"({plugin.error})")]
+                              f"({plugin.error})", piece=piece)]
     if plugin.entry is None:
         if plugin.other_scopes:
             scopes = ", ".join(plugin.other_scopes)
             why = f"is installed in Claude Code only at {scopes} scope, which reaches one project"
         else:
             why = "isn't installed in Claude Code"
-        return [Finding(FAIL, f"the Actual plugin {why}, so Claude Code agents' changes aren't checked", fixable=True)]
+        return [Finding(FAIL, f"the Actual plugin {why}, so Claude Code agents' changes aren't checked", fixable=True,
+                        piece=piece)]
     if not plugin.entry.get("enabled"):
-        return [Finding(FAIL, "the Actual plugin is turned off in Claude Code, so it checks nothing", fixable=True)]
+        return [Finding(FAIL, "the Actual plugin is turned off in Claude Code, so it checks nothing", fixable=True,
+                        piece=piece)]
     if not plugin.root or not plugin.root.is_dir():
         return [Finding(FAIL, f"Claude Code lists the plugin at {plugin.root}, which doesn't exist: "
-                              f"claude plugin uninstall {PLUGIN}, then run the fix")]
+                              f"claude plugin uninstall {PLUGIN}, then run the fix", piece=piece)]
     return [Finding(OK, f"plugin {plugin.plugin_version() or '(version unknown)'} in Claude Code, installed for "
                         "your user and turned on")]
 
 
 def check_codex(hooks: Hooks) -> List[Finding]:
+    piece = "the plugin in Codex"
     if shutil.which("codex") is None:
-        return [Finding(FAIL, "Codex isn't on PATH, and the plugin runs inside Codex: install Codex first")]
+        return [Finding(FAIL, "Codex isn't on PATH, and the plugin runs inside Codex: install Codex first",
+                        piece="Codex")]
     if not hooks.readable:
-        return [Finding(FAIL, f"{hooks.file} isn't valid JSON, so Codex runs none of its hooks: fix or move it")]
+        return [Finding(FAIL, f"{hooks.file} isn't valid JSON, so Codex runs none of its hooks: fix or move it",
+                        piece="Codex's hooks.json")]
     if hooks.key is None:
-        return [Finding(FAIL, f"{hooks.file} has no Actual change check, so Codex checks nothing", fixable=True)]
+        return [Finding(FAIL, f"{hooks.file} has no Actual change check, so Codex checks nothing", fixable=True,
+                        piece=piece)]
     if not hooks.current or not hooks.current.is_dir():
-        return [Finding(FAIL, f"the hooks run {hooks.current}, which doesn't exist", fixable=True)]
+        return [Finding(FAIL, f"the hooks run {hooks.current}, which doesn't exist", fixable=True, piece=piece)]
     found = [Finding(OK, f"plugin {hooks.plugin_version() or '(version unknown)'} in Codex, its hooks in "
                          f"{hooks.file}")]
     try:
@@ -530,17 +545,6 @@ def check_codex(hooks: Hooks) -> List[Finding]:
     return found
 
 
-def check_sign_in(cli: Cli) -> List[Finding]:
-    code, _, err = run([cli.path or "actual", "whoami"], env=cli_env())
-    if code == 2:
-        return [Finding(OK, "your own CLI is signed out of Actual AI, so checks and decisions stay local")]
-    if code == 0:
-        return [Finding(WARN, "your own CLI is signed in to Actual AI, so any checkout holding decisions that you "
-                              "open in Claude Code or Codex is added to your Actual AI organization by itself: "
-                              "actual logout keeps everything local")]
-    return [Finding(NOTE, f"couldn't tell whether your own CLI is signed in ({last_line(err, code)})")]
-
-
 def check_agents(city: City, cli: Optional[Cli]) -> List[Finding]:
     """The city's agent settings. Without a working CLI, only the parts in city.toml."""
     env = city.env()
@@ -550,18 +554,19 @@ def check_agents(city: City, cli: Optional[Cli]) -> List[Finding]:
     else:
         found.append(Finding(WARN, "ACTUAL_UNATTENDED isn't on for the city's sessions, so a conflict ends an agent's "
                                    "turn to ask a person who isn't there: add ACTUAL_UNATTENDED = \"on\" under "
-                                   "[workspace.env] in city.toml"))
+                                   "[workspace.env] in city.toml", piece="ACTUAL_UNATTENDED", place="city.toml"))
     if FRAGMENT in city.fragments():
         found.append(Finding(OK, f"agents get the {FRAGMENT} fragment"))
     else:
         found.append(Finding(WARN, f"agents don't get the {FRAGMENT} fragment: add \"{FRAGMENT}\" to append_fragments "
-                                   "under [agent_defaults] in city.toml"))
+                                   "under [agent_defaults] in city.toml", piece=f"the {FRAGMENT} fragment",
+                             place="city.toml"))
     folder, why = city.agent_dir()
     if folder is None:
         if why == "unset":
             why = ("agents share your own CLI config and sign-in: add ACTUAL_CONFIG_DIR = "
                    f"\"{SUGGESTED_AGENT_DIR}\" under [workspace.env] in city.toml")
-        found.append(Finding(WARN, why))
+        found.append(Finding(WARN, why, piece="ACTUAL_CONFIG_DIR", place="city.toml"))
         return found
     if cli is None or cli.version is None:
         found.append(Finding(NOTE, f"the agents' CLI config in {folder} wasn't read, since the CLI can't run"))
@@ -569,7 +574,8 @@ def check_agents(city: City, cli: Optional[Cli]) -> List[Finding]:
     values = agent_values(cli, folder)
     missing = [f"{key} {value}" for key, value in AGENT_SETTINGS if values.get(key) != value]
     if missing:
-        found.append(Finding(WARN, f"the agents' CLI config in {folder} lacks {', '.join(missing)}", fixable=True))
+        found.append(Finding(WARN, f"the agents' CLI config in {folder} lacks {', '.join(missing)}", fixable=True,
+                             piece="the agents' CLI config"))
     else:
         found.append(Finding(OK, f"the agents' CLI config in {folder} has telemetry and update checks off"))
         runner, model = values.get("runner"), values.get("model")
@@ -587,7 +593,8 @@ def check_agents(city: City, cli: Optional[Cli]) -> List[Finding]:
         if code == 0:
             found.append(Finding(WARN, f"the agents' CLI config in {folder} is signed in to Actual AI, so agents "
                                        "add the checkouts they work in to your organization: "
-                                       f"ACTUAL_CONFIG_DIR=\"{folder}\" actual logout"))
+                                       f"ACTUAL_CONFIG_DIR=\"{folder}\" actual logout",
+                                 piece="the agents' Actual AI sign-in"))
     return found
 
 
@@ -614,24 +621,25 @@ def check_rig(name: str, rig: Path, cli: Cli) -> Tuple[List[Finding], bool]:
     except ValueError:
         listed = None
     if not isinstance(listed, dict):
-        return [Finding(WARN, f"{name}: actual rules ls couldn't read .actual/rules ({last_line(err, code)})")], False
+        return [Finding(WARN, f"{name}: actual rules ls couldn't read .actual/rules ({last_line(err, code)})",
+                        piece=".actual/rules", place=name)], False
     summary = listed.get("summary") or {}
     docs, rules, errors = summary.get("documents", 0), summary.get("rules", 0), summary.get("errors", 0)
     if not docs:
         return [Finding(WARN, f"{name}: .actual/rules holds no document with a rules section, so nothing is "
-                              "checked")], False
+                              "checked", piece=".actual/rules", place=name)], False
     found = [Finding(OK, f"{name}: {docs} ADR{'s' if docs != 1 else ''}, {rules} rules under the checks")]
     if errors:
         found.append(Finding(WARN, f"{name}: {errors} file(s) in .actual/rules don't parse and aren't enforced; "
-                                   f"actual rules ls {rig} names them"))
+                                   f"actual rules ls {rig} names them", piece=".actual/rules", place=name))
     code, tracked = git(rig, "ls-files", "--", ".actual/rules")
     if code != 0 or not tracked:
         found.append(Finding(WARN, f"{name}: .actual/rules isn't committed, so worktrees your agents work in won't "
-                                   "have it: git add .actual/rules and commit"))
+                                   "have it: git add .actual/rules and commit", piece=".actual/rules", place=name))
     elif git(rig, "rev-parse", "--verify", "-q", "refs/remotes/origin/main")[0] == 0:
         if not git(rig, "ls-tree", "refs/remotes/origin/main", "--", ".actual/rules")[1]:
             found.append(Finding(WARN, f"{name}: .actual/rules isn't on origin/main, so worktrees started from it "
-                                       "won't have it: git push origin main"))
+                                       "won't have it: git push origin main", piece=".actual/rules", place=name))
     return found, True
 
 
@@ -671,14 +679,16 @@ def check_hosts(city: City, hosts: List[str], absent: Dict[str, List[str]], othe
     if not hosts and absent:
         if len(absent) == 1:
             host = HOSTS[next(iter(absent))]
-            return [Finding(FAIL, f"{host} isn't on PATH, and the plugin runs inside {host}: install it first")]
+            return [Finding(FAIL, f"{host} isn't on PATH, and the plugin runs inside {host}: install it first",
+                            piece=host)]
         return [Finding(FAIL, "neither Claude Code nor Codex is on PATH, and the plugin runs inside one of them: "
-                              "install one of them first")]
+                              "install one of them first", piece="Claude Code or Codex")]
     if not hosts:
         if city.config is None:
-            return [Finding(FAIL, "neither Claude Code nor Codex is on PATH, and the plugin runs inside one of them")]
+            return [Finding(FAIL, "neither Claude Code nor Codex is on PATH, and the plugin runs inside one of them",
+                            piece="Claude Code or Codex")]
         return [Finding(WARN, "none of the city's agents runs Claude Code or Codex, the two agents the plugin works "
-                              "in, so no change is checked")]
+                              "in, so no change is checked", piece="the city's agents")]
     found = [Finding(NOTE, skipped(host, agents, "check")) for host, agents in absent.items()]
     if others:
         found.append(Finding(NOTE, f"{len(others)} agent(s) run neither Claude Code nor Codex, so the plugin can't "
@@ -699,10 +709,9 @@ def survey(city_given: Optional[str]) -> List[Finding]:
         findings += check_codex(codex)
     findings += check_hosts(city, hosts, absent, others)
     works = cli.version is not None
-    if works:
-        findings += check_sign_in(cli)
     if city.config is None:
-        findings.append(Finding(WARN, f"{city.error}, so the agents' settings and the rigs weren't checked"))
+        findings.append(Finding(WARN, f"{city.error}, so the agents' settings and the rigs weren't checked",
+                                piece="city.toml"))
     else:
         findings += check_agents(city, cli if works else None)
         if works:
@@ -712,14 +721,38 @@ def survey(city_given: Optional[str]) -> List[Finding]:
     return findings
 
 
+def joined(names: List[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def named(problems: List[Finding]) -> Tuple[str, int]:
+    """The problems' pieces as one phrase, each named once and those in one place together, and how many."""
+    places: Dict[str, List[str]] = {}
+    for f in problems:
+        pieces = places.setdefault(f.place, [])
+        name = f.piece or f.message
+        if name not in pieces:
+            pieces.append(name)
+    phrase = joined([joined(pieces) + (f" in {place}" if place else "") for place, pieces in places.items()])
+    return phrase, sum(len(pieces) for pieces in places.values())
+
+
 def summarize(findings: List[Finding]) -> Tuple[int, str]:
     code = max(EXIT[f.level] for f in findings)
     problems = [f for f in findings if f.level in (WARN, FAIL)]
-    hint = f" ({FIX_COMMAND} sets it up)" if any(f.fixable for f in problems) else ""
-    if code == 2:
+    if len(problems) == 1:
+        hint = f" ({FIX_COMMAND} sets it up)" if problems[0].fixable else ""
         return code, f"not ready: {problems[0].message}{hint}"
-    if code == 1:
-        return code, f"{len(problems)} piece(s) missing or unconfirmed, first: {problems[0].message}{hint}"
+    if problems:
+        parts: List[str] = []
+        fixes = [f for f in problems if f.fixable]
+        if fixes:
+            parts.append(f"the fix sets up {named(fixes)[0]} ({FIX_COMMAND})")
+        yours = [f for f in problems if not f.fixable]
+        if yours:
+            phrase, count = named(yours)
+            parts.append(f"{phrase} {'needs' if count == 1 else 'need'} you (--verbose says how)")
+        return code, "not ready: " + "; ".join(parts)
     rigs = [f.message.split(":")[0] for f in findings if f.level == OK and "under the checks" in f.message]
     where = f"checks on for {', '.join(rigs)}" if rigs else "no rig has rules yet"
     return code, f"ready: CLI, plugin and agent settings in place; {where}"

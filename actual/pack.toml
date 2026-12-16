@@ -7,9 +7,8 @@
 #
 #   1. A DOCTOR CHECK, doctor/setup/ (`actual:setup`), that reads every piece
 #      where it lives: the CLI and the plugin version it needs, the plugin in
-#      Claude Code and its hooks in Codex, your own Actual AI sign-in, the
-#      agents' settings in city.toml and their CLI config, and each rig's
-#      .actual/rules.
+#      Claude Code and its hooks in Codex, the agents' settings in city.toml
+#      and their CLI config, and each rig's .actual/rules.
 #   2. A FIX for that check, which installs what's missing with no terminal
 #      and no sudo: the CLI (Homebrew, else npm into ~/.local), the plugin
 #      through each agent's plugin commands (plus `actual plugin update` for
