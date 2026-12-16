@@ -64,7 +64,7 @@ gc doctor --check actual:setup --fix --check-timeout 10m
 gc doctor --check actual:setup --verbose
 ```
 
-`--check-timeout 10m` gives a Homebrew install time to finish. A finished setup reads `✓ actual:setup — ready: CLI, plugin and agent settings in place`, followed by the rigs whose rules are under the checks. When the fix fails, `.gc/runtime/packs/actual/setup-fix.log` in the city shows the command that stopped, and [`doctor/setup/help.md`](doctor/setup/help.md) has each step to run by hand.
+`--check-timeout 10m` gives a Homebrew install time to finish. A finished setup reads `✓ actual:setup — ready: CLI, plugin and agent settings in place`, followed by the rigs whose rules are under the checks. Until then, the line names what the fix sets up and what needs you, and `--verbose` adds a line for each piece. When the fix fails, `.gc/runtime/packs/actual/setup-fix.log` in the city shows the command that stopped, and [`doctor/setup/help.md`](doctor/setup/help.md) has each step to run by hand.
 
 ### 5. Set up your decisions
 
