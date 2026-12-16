@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PACK = Path(__file__).resolve().parents[1]
 TOOL = PACK / "assets" / "scripts" / "actual_doctor.py"
@@ -59,7 +60,8 @@ def link_cli(folder, version, channel):
 
 FAKE_ACTUAL = PRELUDE + r'''
 config_dir = os.environ.get("ACTUAL_CONFIG_DIR") or os.path.join(os.environ["HOME"], ".actualai", "actual")
-log("actual", no_update=os.environ.get("ACTUAL_NO_UPDATE_CHECK"), config_dir=os.environ.get("ACTUAL_CONFIG_DIR"))
+log("actual", no_update=os.environ.get("ACTUAL_NO_UPDATE_CHECK"), config_dir=os.environ.get("ACTUAL_CONFIG_DIR"),
+    codex_home=os.environ.get("CODEX_HOME"))
 if args[:2] != ["plugin", "update"] and os.environ.get("ACTUAL_NO_UPDATE_CHECK") != "1":
     sys.exit("update check left on")
 configs = state.setdefault("configs", {})
@@ -128,8 +130,19 @@ else:
 '''
 
 FAKE_CODEX = PRELUDE + r'''
-log("codex")
-if args == ["plugin", "marketplace", "add", "actual-software/actual-plugin"]:
+log("codex", codex_home=os.environ.get("CODEX_HOME"))
+if os.environ.get("CODEX_HOME") and not os.path.isdir(os.environ["CODEX_HOME"]):
+    sys.exit("CODEX_HOME points to %s, but that path does not exist" % os.environ["CODEX_HOME"])
+if args[-1:] == ["--json"] and state.get("codex_lists_fail"):
+    sys.exit("error: unexpected argument '--json' found")
+if args == ["plugin", "marketplace", "list", "--json"]:
+    print(json.dumps({"marketplaces": [{"name": "actual-ai"}] if state.get("marketplace") else []}))
+elif args == ["plugin", "list", "--json"]:
+    print(json.dumps({"installed": [{"pluginId": "actual@actual-ai", "installed": True, "enabled": True}]
+                      if state.get("codex_plugin") else [], "available": []}))
+elif args == ["plugin", "marketplace", "add", "actual-software/actual-plugin"]:
+    if state.get("marketplace") == "pinned":  # added with --ref, which Codex 0.174.0 won't add over
+        sys.exit("Error: marketplace 'actual-ai' is already added from a different source")
     state["marketplace"] = True
     save()
 elif args == ["plugin", "add", "actual@actual-ai"]:
@@ -142,11 +155,12 @@ else:
 '''
 
 FAKE_CLAUDE = PRELUDE + r'''
-log("claude")
+log("claude", config_dir=os.environ.get("CLAUDE_CONFIG_DIR"))
 home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ["HOME"], ".claude"))
+at = "@" + os.environ["CLAUDE_CONFIG_DIR"] if os.environ.get("CLAUDE_CONFIG_DIR") else ""  # another home's state
 version = state.get("plugin_version", "3.7.6")
 root = home / "plugins" / "cache" / "actual-ai" / "actual" / version
-plugin = state.get("claude_plugin")
+plugin = state.get("claude_plugin" + at)
 if args == ["plugin", "list", "--json"]:
     if state.get("claude_list_fails"):
         sys.exit("plugin list failed")
@@ -156,18 +170,18 @@ elif args == ["plugin", "marketplace", "list", "--json"]:
     if state.get("claude_marketplace_list_fails"):
         sys.exit("marketplace list failed")
     print(json.dumps([dict(name="actual-ai", source="github", repo="actual-software/actual-plugin")]
-                     if "claude_marketplace" in state else []))
+                     if "claude_marketplace" + at in state else []))
 elif args == ["plugin", "marketplace", "add", "actual-software/actual-plugin"]:
-    state["claude_marketplace"] = {}  # like Claude Code 2.1.287, a re-add rewrites the entry without autoUpdate
+    state["claude_marketplace" + at] = {}  # like Claude Code 2.1.287, a re-add rewrites the entry without autoUpdate
     save()
 elif args == ["plugin", "install", "actual@actual-ai", "--scope", "user"]:
-    if "claude_marketplace" not in state:
+    if "claude_marketplace" + at not in state:
         sys.exit('Plugin "actual" not found in marketplace "actual-ai"')
     (root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
     (root / "hooks" / "lib").mkdir(parents=True, exist_ok=True)
     (root / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "actual", "version": version}))
     (root / "hooks" / "lib" / "bootstrap.sh").write_text("MIN_CLI_VERSION=%s\n" % state.get("min_cli", "0.20.0"))
-    state["claude_plugin"] = {"scope": "user", "enabled": True}
+    state["claude_plugin" + at] = {"scope": "user", "enabled": True}
     save()
 elif args == ["plugin", "enable", "actual@actual-ai", "--scope", "user"] and plugin:
     plugin["enabled"] = True
@@ -199,10 +213,15 @@ sys.exit("sudo isn't allowed here")
 
 
 class Box(unittest.TestCase):
-    """A temporary home, city and rig, with stand-ins on a PATH that holds nothing else but git and python3."""
+    """A temporary home, city and rig, with stand-ins on a PATH that holds nothing else but git and python3.
+
+    The agents' PATH leaves out gc's platform folders (/opt/homebrew/bin and the like), so no real tool answers.
+    """
 
     def setUp(self):
         self.saved_env = dict(os.environ)
+        self.addCleanup(setattr, doctor, "GC_SYSTEM_DIRS", doctor.GC_SYSTEM_DIRS)
+        doctor.GC_SYSTEM_DIRS = {}
         self.tmp = tempfile.TemporaryDirectory()
         self.root = root = Path(self.tmp.name)
         self.fakes = root / "fakes"
@@ -365,6 +384,7 @@ class CheckTests(Box):
         self.assertIn("ascii-art: 1 ADR, 13 rules under the checks", out)
         self.assertIn(f"the agents' CLI config in {self.agents} has telemetry and update checks off", out)
         self.assertIn("note  each agent's checks run on its own CLI and default model", out)
+        self.assertNotIn("your shell's", out)
         self.assertEqual(self.calls("claude"), [])  # a Codex-only city reads nothing of Claude Code
 
     def test_every_cli_call_has_the_update_check_off(self):
@@ -390,13 +410,15 @@ class CheckTests(Box):
         self.assertIn("the rigs weren't checked, since the CLI can't run", out)
         self.assertIn("ok    agents run unattended", out)  # city.toml is read without the CLI
 
-    def test_cli_in_local_bin_off_path_fails(self):
+    def test_a_cli_only_the_agents_path_finds_is_a_note(self):
         self.remove_cli()
-        self.install_cli(self.home / ".local" / "bin")
+        local_bin = self.home / ".local" / "bin"
+        self.install_cli(local_bin)  # gc puts ~/.local/bin first on its agents' PATH, while this shell lacks it
         code, out = self.check()
-        self.assertEqual(code, 2, out)
-        self.assertIn("which isn't on PATH", out.splitlines()[0])
-        self.assertNotIn("--fix", out.splitlines()[0])
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"ok    actual 0.21.0 at {local_bin / 'actual'}", out)
+        self.assertIn(f"note  actual is in {local_bin}, which is on the PATH gc gives agents but not on your shell's: "
+                      "to run it yourself, open a new login shell or add the folder to PATH in your shell profile", out)
 
     def test_cli_older_than_the_plugin_needs_fails(self):
         self.state["version"] = "0.19.1"
@@ -450,6 +472,21 @@ class CheckTests(Box):
         self.assertEqual(code, 0, out)
         self.assertIn(f"its hooks in {moved / 'hooks.json'}", out)
 
+    def test_a_codex_home_moved_in_city_toml_is_read_there(self):
+        agents = self.home / ".codex-agents"
+        self.state["gc_config"]["Workspace"]["Env"]["CODEX_HOME"] = "$HOME/.codex-agents"
+        code, out = self.check()
+        self.assertEqual(code, 2, out)  # your own ~/.codex has the hooks, the agents' home doesn't
+        self.assertIn(f"{agents / 'hooks.json'} has no Actual change check", out.splitlines()[0])
+        agents.mkdir()
+        os.environ["CODEX_HOME"] = str(agents)
+        self.fake("plugin", "update", "--agent", "codex")
+        del os.environ["CODEX_HOME"]
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"its hooks in {agents / 'hooks.json'}", out)
+        self.assertNotIn("trust", out)  # your own sessions don't read the agents' home
+
     def test_missing_codex_fails(self):
         (self.bin / "codex").unlink()
         code, out = self.check()
@@ -471,6 +508,18 @@ class CheckTests(Box):
         self.assertIn('add ACTUAL_UNATTENDED = "on" under [workspace.env]', out)
         self.assertIn('add "actual-guardrails" to append_fragments', out)
         self.assertIn('add ACTUAL_CONFIG_DIR = "$HOME/.actualai/agents" under [workspace.env]', out)
+
+    def test_unattended_counts_only_as_on(self):
+        for value in ("ON", "On", " on", "true", "off"):
+            with self.subTest(value=value):
+                self.state["gc_config"]["Workspace"]["Env"]["ACTUAL_UNATTENDED"] = value
+                code, out = self.check()
+                self.assertEqual(code, 1, out)
+                self.assertIn(f'warn  ACTUAL_UNATTENDED = "{value}" under [workspace.env] isn\'t "on", the one value '
+                              'the plugin reads as on', out)
+        os.environ["MODE"] = "on"
+        self.state["gc_config"]["Workspace"]["Env"]["ACTUAL_UNATTENDED"] = "$MODE"  # gc expands it
+        self.assertEqual(self.check()[0], 0)
 
     def test_global_fragments_count_too(self):
         self.state["gc_config"]["AgentDefaults"] = {}
@@ -621,6 +670,25 @@ class ClaudeCheckTests(Box):
         self.assertEqual(code, 2, out)
         self.assertIn("Claude Code isn't on PATH", out)
 
+    def test_a_claude_home_moved_in_city_toml_is_read_there(self):
+        agents = self.home / ".claude-agents"
+        self.state["gc_config"]["Workspace"]["Env"]["CLAUDE_CONFIG_DIR"] = "$HOME/.claude-agents"
+        code, out = self.check()
+        self.assertEqual(code, 2, out)  # installed in your own ~/.claude, not in the agents' home
+        self.assertIn(f"the Actual plugin isn't installed in Claude Code at {agents}, so", out.splitlines()[0])
+        self.assertEqual({c["config_dir"] for c in self.calls("claude")}, {str(agents)})
+
+    def test_tools_only_the_agents_path_finds_share_a_note(self):
+        local_bin = self.home / ".local" / "bin"
+        self.remove_cli()
+        self.install_cli(local_bin)
+        (self.bin / "claude").rename(local_bin / "claude")  # where Claude Code's own installer puts it
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok    plugin 3.7.6 in Claude Code, installed for your user and turned on", out)
+        self.assertIn(f"note  actual and claude are in {local_bin}, which is on the PATH gc gives agents but not on "
+                      "your shell's: to run them yourself", out)
+
     def test_the_floor_comes_from_the_claude_copy(self):
         self.state.update(min_cli="0.22.0", plugin_version="3.8.0")
         self.save()
@@ -752,6 +820,14 @@ class FixTests(Box):
         os.environ["PATH"] = self.path(self.home / ".local" / "bin")
         code, out = self.check()
         self.assertEqual(code, 0, out)
+
+    def test_a_fresh_login_reads_ready_once_the_fix_installs_the_cli(self):
+        code, out = self.fix()  # npm puts the CLI in ~/.local/bin, which this shell's PATH lacks
+        self.assertEqual(code, 0, out)
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.splitlines()[0], "ready: CLI, plugin and agent settings in place; checks on for ascii-art")
+        self.assertIn(f"note  actual is in {self.home / '.local' / 'bin'}, which is on the PATH gc gives agents", out)
 
     def test_every_command_goes_to_the_log_in_the_city(self):
         self.fix()
@@ -909,6 +985,52 @@ class FixTests(Box):
         self.assertIn("couldn't read Claude Code's marketplaces (marketplace list failed)", out)
         self.assertEqual(self.ran(), [])
 
+    def test_a_codex_marketplace_already_added_is_left_as_it_is(self):
+        self.install_cli(self.bin)
+        self.set_agent_config()
+        self.state["marketplace"] = "pinned"  # added with --ref, so a plain add fails
+        code, out = self.fix()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.ran(), [["codex", "plugin", "add", "actual@actual-ai"],
+                                      ["actual", "plugin", "update", "--agent", "codex"]])
+        self.assertEqual(self.state["marketplace"], "pinned")
+        self.assertEqual(self.check()[0], 0)
+
+    def test_a_codex_plugin_already_added_only_gets_its_hooks(self):
+        self.install_cli(self.bin)
+        self.set_agent_config()
+        self.state.update(marketplace=True, codex_plugin=True)
+        code, out = self.fix()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.ran(), [["actual", "plugin", "update", "--agent", "codex"]])
+
+    def test_unreadable_codex_lists_stop_before_any_codex_write(self):
+        self.install_cli(self.bin)
+        self.state["codex_lists_fail"] = True
+        code, out = self.fix()
+        self.assertEqual(code, 1, out)
+        self.assertIn("couldn't read what Codex has added (codex plugin marketplace list --json failed: error: "
+                      "unexpected argument '--json' found), so the fix leaves it alone", out)
+        self.assertEqual(self.ran(), [])
+
+    def test_homes_moved_in_city_toml_are_set_up_there(self):
+        self.city_runs("claude", "codex")
+        claude_home, codex_home = self.home / ".claude-agents", self.home / ".codex-agents"
+        self.state["gc_config"]["Workspace"]["Env"].update(CLAUDE_CONFIG_DIR="$HOME/.claude-agents",
+                                                           CODEX_HOME="$HOME/.codex-agents")
+        code, out = self.fix()
+        self.assertEqual(code, 0, out)
+        self.assertEqual({c["config_dir"] for c in self.calls("claude")}, {str(claude_home)})
+        self.assertEqual({c["codex_home"] for c in self.calls("codex")}, {str(codex_home)})
+        updates = [c for c in self.calls("actual") if c["argv"][:2] == ["plugin", "update"]]
+        self.assertEqual([c["codex_home"] for c in updates], [str(codex_home)])
+        self.assertTrue((codex_home / "hooks.json").is_file())
+        self.assertFalse((self.home / ".codex" / "hooks.json").exists())  # your own Codex is as it was
+        log = (self.state_dir / "setup-fix.log").read_text(encoding="utf-8")
+        self.assertIn(f"$ CODEX_HOME={codex_home} {self.bin / 'codex'} plugin add actual@actual-ai", log)
+        self.assertIn(f"$ CLAUDE_CONFIG_DIR={claude_home} {self.bin / 'claude'} plugin install actual@actual-ai", log)
+        self.assertEqual(self.check()[0], 0)
+
     def test_a_city_running_neither_installs_nothing(self):
         self.city_runs("gemini")
         code, out = self.fix()
@@ -954,6 +1076,9 @@ class FixTests(Box):
         self.assertFalse(any(c["argv"][:2] == ["config", "set"] for c in self.calls("actual")))
 
     def test_fix_sh_runs_the_fix(self):
+        # The CLI in place, since fix.sh's own process keeps gc's platform folders on the agents' PATH, where a real
+        # Homebrew could answer.
+        self.install_cli(self.bin)
         env = dict(os.environ, GC_PACK_DIR=str(PACK), GC_CITY_PATH=str(self.city))
         done = subprocess.run([str(PACK / "doctor" / "setup" / "fix.sh")], cwd=PACK, env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
@@ -1053,6 +1178,23 @@ class ProviderFamilyTests(unittest.TestCase):
     def test_others_are_neither(self):
         for name in ("opted-out", "loop-a", "gemini", ""):
             self.assertNotIn(self.family(name), doctor.HOSTS, name)
+
+
+class AgentPathTests(unittest.TestCase):
+    """agent_path orders the folders the way gascity's searchpath.ExpandPath does."""
+
+    def test_the_order_gc_builds(self):
+        self.addCleanup(setattr, doctor, "GC_SYSTEM_DIRS", doctor.GC_SYSTEM_DIRS)
+        doctor.GC_SYSTEM_DIRS = {sys.platform: ("/opt/tools/bin",)}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"HOME": tmp}):
+            home = Path(tmp)
+            node = home / ".nvm" / "versions" / "node"
+            for folder in (home / ".cargo" / "bin", node / "v18.20.4" / "bin", node / "v22.11.0" / "bin"):
+                folder.mkdir(parents=True)
+            got = doctor.agent_path(os.pathsep.join(["/usr/bin", str(home / ".local" / "bin"), " ", "/usr/bin"]))
+        self.assertEqual(got.split(os.pathsep), [
+            str(home / ".local" / "bin"), str(home / "bin"), "/usr/bin", str(home / ".cargo" / "bin"),
+            str(node / "v22.11.0" / "bin"), str(node / "v18.20.4" / "bin"), "/opt/tools/bin"])
 
 
 class FragmentTests(unittest.TestCase):
