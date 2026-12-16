@@ -1,8 +1,8 @@
 <p align="center">
   <a href="https://actual.ai/developers">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/actual-software/actual-plugin/03e1b0996dfae64cdacdc25ac33c9bb442a0b8e8/assets/logo-white-text.png">
-      <img src="https://raw.githubusercontent.com/actual-software/actual-plugin/03e1b0996dfae64cdacdc25ac33c9bb442a0b8e8/assets/logo-black-text.png" alt="Actual AI" width="240">
+      <source media="(prefers-color-scheme: dark)" srcset="assets/images/logo-white-text.png">
+      <img src="assets/images/logo-black-text.png" alt="Actual AI" width="240">
     </picture>
   </a>
 </p>
@@ -12,7 +12,6 @@
 <p align="center"><strong>Align every agent in your city with your architecture decisions</strong></p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <a href="https://docs.actual.ai"><img src="https://img.shields.io/badge/docs-docs.actual.ai-black" alt="Docs"></a>
 </p>
 
